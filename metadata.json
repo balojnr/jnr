@@ -1,0 +1,8 @@
+{
+  "name": "KlasVault",
+  "description": "Personal intelligent document vault with AI-powered extraction, structured summaries, folder organization, and vault-wide Q&A.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

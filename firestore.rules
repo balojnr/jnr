@@ -1,0 +1,253 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedSignedIn() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwnerUid(uid) {
+      return isVerifiedSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidVisibility(val) {
+      return val is string && (val == 'private' || val == 'study_group');
+    }
+
+    function isValidTopicsList(topics) {
+      return topics is list
+        && topics.size() <= 8
+        && (topics.size() == 0 || (topics[0] is string && topics[0].size() >= 1 && topics[0].size() <= 40));
+    }
+
+    function isValidIdList(ids) {
+      return ids is list
+        && ids.size() <= 30
+        && (ids.size() == 0 || isValidId(ids[0]));
+    }
+
+    function isValidChatMessages(msgs) {
+      return msgs is list
+        && msgs.size() <= 100
+        && (
+          msgs.size() == 0 ||
+          (
+            msgs[0] is map &&
+            msgs[0].role is string &&
+            (msgs[0].role == 'user' || msgs[0].role == 'assistant') &&
+            msgs[0].text is string &&
+            msgs[0].text.size() <= 30000
+          )
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 320
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCourseFolder(data, userId) {
+      return data.keys().hasAll(['ownerId', 'visibility', 'code', 'name', 'color', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'visibility', 'studyGroupId', 'code', 'name', 'color', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidVisibility(data.visibility)
+        && (!('studyGroupId' in data) || (data.studyGroupId is string && data.studyGroupId.size() <= 128))
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 32
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.color is string && data.color.size() >= 1 && data.color.size() <= 24
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLectureNote(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'visibility', 'courseCode', 'title', 'fileName', 'mimeType', 'fileSize',
+          'contentText', 'topics', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'visibility', 'studyGroupId', 'courseCode', 'title', 'fileName', 'mimeType', 'fileSize',
+          'contentText', 'topics', 'mastered', 'masteredAtMs', 'lastQuizScore',
+          'lastQuizTotal', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidVisibility(data.visibility)
+        && (!('studyGroupId' in data) || (data.studyGroupId is string && data.studyGroupId.size() <= 128))
+        && data.courseCode is string && data.courseCode.size() >= 1 && data.courseCode.size() <= 32
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 150
+        && data.fileSize is int && data.fileSize >= 0 && data.fileSize <= 104857600
+        && data.contentText is string && data.contentText.size() <= 60000
+        && isValidTopicsList(data.topics)
+        && (!('mastered' in data) || data.mastered is bool)
+        && (!('masteredAtMs' in data) || (data.masteredAtMs is int && data.masteredAtMs >= 0))
+        && (!('lastQuizScore' in data) || (data.lastQuizScore is int && data.lastQuizScore >= 0 && data.lastQuizScore <= 20))
+        && (!('lastQuizTotal' in data) || (data.lastQuizTotal is int && data.lastQuizTotal >= 1 && data.lastQuizTotal <= 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatSession(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'visibility', 'title', 'examCramMode', 'attachmentNoteIds', 'messages', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'visibility', 'title', 'examCramMode', 'attachmentNoteIds', 'messages', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidVisibility(data.visibility)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.examCramMode is bool
+        && isValidIdList(data.attachmentNoteIds)
+        && isValidChatMessages(data.messages)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /users/{userId} (Strict Per-User Isolation)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwnerUid(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwnerUid(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwnerUid(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwnerUid(userId);
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/courses/{courseId}
+      // -----------------------------------------------------------------------
+      match /courses/{courseId} {
+        allow get: if isValidId(userId) && isValidId(courseId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(courseId)
+          && isOwnerUid(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidCourseFolder(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(courseId)
+          && isOwnerUid(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidCourseFolder(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'color', 'visibility', 'studyGroupId', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(courseId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/notes/{noteId}
+      // -----------------------------------------------------------------------
+      match /notes/{noteId} {
+        allow get: if isValidId(userId) && isValidId(noteId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(noteId)
+          && isOwnerUid(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidLectureNote(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(noteId)
+          && isOwnerUid(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidLectureNote(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'courseCode', 'title', 'contentText', 'topics', 'visibility', 'studyGroupId', 'updatedAt'
+            ]) ||
+            (
+              incoming().mastered == true &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'mastered', 'masteredAtMs', 'lastQuizScore', 'lastQuizTotal', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(noteId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/chats/{chatId}
+      // -----------------------------------------------------------------------
+      match /chats/{chatId} {
+        allow get: if isValidId(userId) && isValidId(chatId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(chatId)
+          && isOwnerUid(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidChatSession(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(chatId)
+          && isOwnerUid(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidChatSession(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'examCramMode', 'attachmentNoteIds', 'messages', 'visibility', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(chatId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

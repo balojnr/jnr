@@ -1,0 +1,751 @@
+import { useMemo, useState } from 'react';
+import {
+  Award,
+  BookOpen,
+  Calculator,
+  Check,
+  Clock,
+  Cloud,
+  Download,
+  FileText,
+  Files,
+  Image as ImageIcon,
+  Layers,
+  Lock,
+  MessageSquareText,
+  Plus,
+  Search,
+  Share2,
+  Trash2,
+} from 'lucide-react';
+import { getFileBlob } from '../lib/localStore';
+import { buildCourseShareUrl } from '../lib/shareCourse';
+import {
+  formatBytes,
+  formatDateMs,
+  type CourseFolder,
+  type LectureNote,
+} from '../types/vault';
+import type { PracticeMode } from './PracticeModal';
+
+export type LibraryFilter = 'all' | 'recent' | string;
+
+interface LibraryViewProps {
+  storageUserId: string;
+  isCloudConnected: boolean;
+  onConnectCloud: () => void;
+  courses: CourseFolder[];
+  notes: LectureNote[];
+  filter: LibraryFilter;
+  onFilterChange: (filter: LibraryFilter) => void;
+  onOpenUpload: (defaultCourseCode?: string) => void;
+  onOpenReader: (note: LectureNote) => void;
+  onAskAIWithNote: (note: LectureNote) => void;
+  onOpenPractice: (note: LectureNote, mode: PracticeMode) => void;
+  onExamCramCourse: (courseCode: string) => void;
+  onDeleteNote: (note: LectureNote) => void;
+}
+
+function buildReadableExcerpt(markdown: string): string {
+  return markdown
+    .replace(/^#+\s+/gm, '')
+    .replace(/\*\*/g, '')
+    .replace(/`/g, '')
+    .replace(/\|/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function LibraryView({
+  storageUserId,
+  isCloudConnected,
+  onConnectCloud,
+  courses,
+  notes,
+  filter,
+  onFilterChange,
+  onOpenUpload,
+  onOpenReader,
+  onAskAIWithNote,
+  onOpenPractice,
+  onExamCramCourse,
+  onDeleteNote,
+}: LibraryViewProps) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [copiedCourseCode, setCopiedCourseCode] = useState<string | null>(null);
+
+  const courseMap = useMemo(
+    () => new Map(courses.map((c) => [c.code.toUpperCase(), c])),
+    [courses]
+  );
+
+  const courseStats = useMemo(() => {
+    const map = new Map<
+      string,
+      { total: number; mastered: number; pct: number; notes: LectureNote[] }
+    >();
+    for (const c of courses) {
+      const codeKey = c.code.toUpperCase();
+      const matching = notes.filter((n) => n.courseCode.toUpperCase() === codeKey);
+      const mastered = matching.filter((n) => Boolean(n.mastered)).length;
+      const pct = matching.length > 0 ? Math.round((mastered / matching.length) * 100) : 0;
+      map.set(codeKey, {
+        total: matching.length,
+        mastered,
+        pct,
+        notes: matching,
+      });
+    }
+    return map;
+  }, [courses, notes]);
+
+  const recentThresholdMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+
+  const filteredNotes = useMemo(() => {
+    let base = [...notes].sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+    if (filter === 'recent') {
+      const recentOnes = base.filter((n) => n.createdAtMs >= recentThresholdMs);
+      base = recentOnes.length > 0 ? recentOnes : base.slice(0, 6);
+    } else if (filter !== 'all') {
+      base = base.filter((n) => n.courseCode.toUpperCase() === filter.toUpperCase());
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      base = base.filter((n) => {
+        const course = courseMap.get(n.courseCode.toUpperCase());
+        return (
+          n.title.toLowerCase().includes(q) ||
+          n.courseCode.toLowerCase().includes(q) ||
+          (course?.name.toLowerCase().includes(q) ?? false) ||
+          n.fileName.toLowerCase().includes(q) ||
+          n.topics.some((t) => t.toLowerCase().includes(q)) ||
+          n.contentText.toLowerCase().includes(q)
+        );
+      });
+    }
+
+    return base;
+  }, [notes, filter, searchQuery, courseMap, recentThresholdMs]);
+
+  const handleDirectDownload = async (note: LectureNote) => {
+    const stored = await getFileBlob(storageUserId, note.id);
+    const blob =
+      stored?.blob ||
+      new Blob([note.contentText || note.title], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = note.fileName;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleShareCourseLink = async (course: CourseFolder) => {
+    const stats = courseStats.get(course.code.toUpperCase());
+    const shareUrl = await buildCourseShareUrl(course, stats?.notes || []);
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = shareUrl;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      textarea.remove();
+    }
+    setCopiedCourseCode(course.code.toUpperCase());
+    window.setTimeout(() => {
+      setCopiedCourseCode((prev) => (prev === course.code.toUpperCase() ? null : prev));
+    }, 2600);
+  };
+
+  const activeCourse =
+    filter !== 'all' && filter !== 'recent'
+      ? courseMap.get(filter.toUpperCase())
+      : undefined;
+  const activeCourseStats = activeCourse
+    ? courseStats.get(activeCourse.code.toUpperCase())
+    : undefined;
+  const activeCourseDefault =
+    filter !== 'all' && filter !== 'recent' ? filter : undefined;
+
+  return (
+    <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left Sidebar — Modular Private Vault Section */}
+        <aside className="lg:col-span-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-5 lg:sticky lg:top-24">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5" />
+                <span>Private Vault</span>
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => onFilterChange('all')}
+                className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                  filter === 'all'
+                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Files className="w-4 h-4 shrink-0" />
+                  <span>All Notes</span>
+                </span>
+                <span className="text-xs font-mono tabular-nums opacity-75">{notes.length}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onFilterChange('recent')}
+                className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                  filter === 'recent'
+                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Clock className="w-4 h-4 shrink-0" />
+                  <span>Recent</span>
+                </span>
+                <span className="text-xs font-mono tabular-nums opacity-75">
+                  {notes.filter((n) => n.createdAtMs >= recentThresholdMs).length || Math.min(notes.length, 6)}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between px-2 mb-2.5">
+              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                Course Folders
+              </span>
+              <button
+                type="button"
+                onClick={() => onOpenUpload()}
+                className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+              >
+                + Add Note
+              </button>
+            </div>
+
+            {courses.length === 0 ? (
+              <p className="px-2 py-2 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                No course folders yet. Upload a lecture note to create your first private course.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {courses.map((course) => {
+                  const stats = courseStats.get(course.code.toUpperCase()) || {
+                    total: 0,
+                    mastered: 0,
+                    pct: 0,
+                    notes: [],
+                  };
+                  const isSelected = filter.toUpperCase() === course.code.toUpperCase();
+                  const isCopied = copiedCourseCode === course.code.toUpperCase();
+
+                  return (
+                    <div
+                      key={course.id}
+                      className={`rounded-lg transition-colors ${
+                        isSelected
+                          ? 'bg-blue-50 dark:bg-blue-950/50'
+                          : 'hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 px-2.5 py-2">
+                        <button
+                          type="button"
+                          onClick={() => onFilterChange(course.code)}
+                          className={`flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer ${
+                            isSelected
+                              ? 'text-blue-700 dark:text-blue-300 font-medium'
+                              : 'text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <span
+                            className="w-2.5 h-2.5 rounded-xs shrink-0"
+                            style={{ backgroundColor: course.color }}
+                          />
+                          <span className="truncate flex-1">
+                            <span className="font-mono text-xs font-semibold block">
+                              {course.code}
+                            </span>
+                            {course.name && course.name !== course.code && (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400 block truncate">
+                                {course.name}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                            {stats.mastered}/{stats.total}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleShareCourseLink(course);
+                            }}
+                            title={isCopied ? 'Course link copied!' : `Share ${course.code} course link`}
+                            aria-label={`Share ${course.code} course link`}
+                            className="p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            {isCopied ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            ) : (
+                              <Share2 className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="px-2.5 pb-2">
+                        <div className="h-1 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-500 transition-all duration-300"
+                            style={{ width: `${stats.pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* Main Library Column */}
+        <section className="lg:col-span-9 space-y-5">
+          {/* Search + Filter + Quick Upload Toolbar */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search your private notes by title, course code, or topic..."
+                className="w-full pl-10 pr-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => onFilterChange('all')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    filter === 'all'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  All Notes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onFilterChange('recent')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    filter === 'recent'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  Recent
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onOpenUpload(activeCourseDefault)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs sm:text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Upload Note</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Course Readiness & Course Rep 1-Link Share Header */}
+          {activeCourse && activeCourseStats ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    <span
+                      className="w-2.5 h-2.5 rounded-xs shrink-0"
+                      style={{ backgroundColor: activeCourse.color }}
+                    />
+                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {activeCourse.code}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {activeCourseStats.total} {activeCourseStats.total === 1 ? 'note' : 'notes'}
+                    </span>
+                  </div>
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
+                    {activeCourse.name && activeCourse.name !== activeCourse.code
+                      ? activeCourse.name
+                      : `${activeCourse.code} Course Folder`}
+                  </h2>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleShareCourseLink(activeCourse)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {copiedCourseCode === activeCourse.code.toUpperCase() ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                        <span className="text-emerald-600 dark:text-emerald-400">Course Link Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>Share Course Link</span>
+                      </>
+                    )}
+                  </button>
+
+                  {activeCourseStats.total > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onExamCramCourse(activeCourse.code)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>Exam Cram All Notes</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    Course Readiness Progress
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    {activeCourseStats.mastered} / {activeCourseStats.total} notes mastered ({activeCourseStats.pct}%)
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${activeCourseStats.pct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : (
+            courses.length > 0 &&
+            !searchQuery && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+                {courses.map((course) => {
+                  const stats = courseStats.get(course.code.toUpperCase()) || {
+                    total: 0,
+                    mastered: 0,
+                    pct: 0,
+                    notes: [],
+                  };
+                  const isCopied = copiedCourseCode === course.code.toUpperCase();
+
+                  return (
+                    <div
+                      key={course.id}
+                      onClick={() => onFilterChange(course.code)}
+                      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 rounded-xl p-4 space-y-3 cursor-pointer transition-colors"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-xs">
+                            <span
+                              className="w-2 h-2 rounded-xs shrink-0"
+                              style={{ backgroundColor: course.color }}
+                            />
+                            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                              {course.code}
+                            </span>
+                            <span className="text-slate-400 font-mono tabular-nums">
+                              · {stats.total} {stats.total === 1 ? 'note' : 'notes'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                            {course.name && course.name !== course.code
+                              ? course.name
+                              : 'Course Folder'}
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleShareCourseLink(course);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-500" />
+                              <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Share2 className="w-3 h-3" />
+                              <span>Share Course Link</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                          <span>Readiness</span>
+                          <span className="font-mono tabular-nums">
+                            {stats.mastered}/{stats.total} mastered · {stats.pct}%
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-500 transition-all duration-300"
+                            style={{ width: `${stats.pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          )}
+
+          {/* Notes Grid or Clean Empty State */}
+          {filteredNotes.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center">
+              <div className="mx-auto w-11 h-11 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center mb-4">
+                <BookOpen className="w-5 h-5 text-slate-500 dark:text-slate-400" />
+              </div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 mb-1">
+                {notes.length === 0
+                  ? 'Your private KlasVault is ready'
+                  : 'No matching lecture notes found'}
+              </h3>
+              <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mb-5">
+                {notes.length === 0
+                  ? 'Every account starts with a completely clean, private workspace. Upload your first PDF, Word doc, text file, or whiteboard photo to get started.'
+                  : 'Try clearing your search query or upload a new lecture note to this course folder.'}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                {(searchQuery || filter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      onFilterChange('all');
+                    }}
+                    className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    Show All Notes
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onOpenUpload(activeCourseDefault)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Upload Lecture Note</span>
+                </button>
+                {!isCloudConnected && (
+                  <button
+                    type="button"
+                    onClick={onConnectCloud}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Cloud className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <span>Sign in with Google</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {filteredNotes.map((note) => {
+                const course = courseMap.get(note.courseCode.toUpperCase());
+                const excerpt = buildReadableExcerpt(note.contentText);
+                const isConfirming = confirmDeleteId === note.id;
+
+                return (
+                  <article
+                    key={note.id}
+                    onClick={() => {
+                      if (!isConfirming) onOpenReader(note);
+                    }}
+                    className="group bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 rounded-xl p-5 flex flex-col justify-between transition-colors cursor-pointer"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-3 mb-3">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 shrink-0">
+                            <span
+                              className="w-1.5 h-1.5 rounded-xs"
+                              style={{ backgroundColor: course?.color || '#2563EB' }}
+                            />
+                            <span>{note.courseCode}</span>
+                          </span>
+
+                          {note.mastered && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+                              <Award className="w-3 h-3" />
+                              <span>Mastered</span>
+                            </span>
+                          )}
+
+                          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                            {formatDateMs(note.createdAtMs)} · {formatBytes(note.fileSize)}
+                          </span>
+                        </div>
+
+                        <div
+                          className="flex items-center gap-1 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void handleDirectDownload(note)}
+                            aria-label={`Download ${note.fileName}`}
+                            title="Download original"
+                            className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          >
+                            <Download className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmDeleteId((prev) => (prev === note.id ? null : note.id))
+                            }
+                            aria-label={`Delete ${note.title}`}
+                            title="Delete note"
+                            className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isConfirming && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="mb-3 p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 flex items-center justify-between gap-2"
+                        >
+                          <span className="text-xs font-medium text-red-700 dark:text-red-300">
+                            Remove this note from your private vault?
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-2.5 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                onDeleteNote(note);
+                              }}
+                              className="px-2.5 py-1 text-xs rounded bg-red-600 text-white hover:bg-red-700 cursor-pointer"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 leading-snug mb-1.5 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                        {note.title}
+                      </h3>
+
+                      <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mb-3">
+                        {note.mimeType.startsWith('image/') ? (
+                          <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <FileText className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">{note.fileName}</span>
+                      </div>
+
+                      <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-3 mb-3">
+                        {excerpt || 'Open note to read or ask AI questions.'}
+                      </p>
+
+                      {note.topics.length > 0 && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate mb-4">
+                          {note.topics.slice(0, 4).join(' · ')}
+                        </p>
+                      )}
+                    </div>
+
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="pt-3 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenPractice(note, 'quant')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Calculator className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                          <span>Practice Calculations</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenPractice(note, 'quiz')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Award className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                          <span>5-Q Quiz</span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => onAskAIWithNote(note)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <MessageSquareText className="w-3.5 h-3.5" />
+                        <span>Ask AI</span>
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
