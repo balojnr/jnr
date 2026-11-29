@@ -2,6 +2,7 @@ import type { User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -47,7 +48,11 @@ export async function ensureUserProfile(user: User): Promise<void> {
     0,
     VAULT_LIMITS.DISPLAY_NAME_MAX
   );
-  const email = (user.email || '').slice(0, VAULT_LIMITS.EMAIL_MAX);
+  const rawEmail = (user.email || `${user.uid}@users.local`).trim();
+  const email = (rawEmail.length >= 3 ? rawEmail : `${user.uid}@users.local`).slice(
+    0,
+    VAULT_LIMITS.EMAIL_MAX
+  );
   const photoURL = (user.photoURL || '').slice(0, VAULT_LIMITS.PHOTO_URL_MAX);
 
   try {
@@ -387,7 +392,8 @@ export async function saveCloudChatSession(
   const path = `users/${safeUid}/chats/${safeId}`;
   const ref = doc(db, 'users', safeUid, 'chats', safeId);
 
-  const sanitizedMessages = session.messages
+  const encoder = new TextEncoder();
+  const candidateMessages = session.messages
     .slice(-VAULT_LIMITS.CHAT_MESSAGES_MAX)
     .map((m) => ({
       id: sanitizeId(m.id, `m_${Date.now()}`),
@@ -395,6 +401,20 @@ export async function saveCloudChatSession(
       text: (m.text || '').slice(0, 30000),
       createdAtMs: Math.round(m.createdAtMs || Date.now()),
     }));
+
+  // Keep total serialized chat message payload comfortably under Firestore's 1 MiB document limit
+  const MAX_CHAT_PAYLOAD_BYTES = 680_000;
+  const sanitizedMessages: typeof candidateMessages = [];
+  let runningBytes = 0;
+  for (let i = candidateMessages.length - 1; i >= 0; i--) {
+    const msg = candidateMessages[i];
+    const msgBytes = encoder.encode(msg.text).length + 96;
+    if (sanitizedMessages.length > 0 && runningBytes + msgBytes > MAX_CHAT_PAYLOAD_BYTES) {
+      break;
+    }
+    runningBytes += msgBytes;
+    sanitizedMessages.unshift(msg);
+  }
 
   const sanitizedAttachmentIds = session.attachmentNoteIds
     .slice(0, 30)
@@ -618,14 +638,16 @@ export async function updateCloudAssessment(
     category: assessment.category,
     weightPercent: Math.max(0.5, Math.min(100, Number(assessment.weightPercent || 10))),
     completed: Boolean(assessment.completed),
+    scorePercent:
+      typeof assessment.scorePercent === 'number' && Number.isFinite(assessment.scorePercent)
+        ? Math.max(0, Math.min(100, Number(assessment.scorePercent)))
+        : deleteField(),
+    dueDate:
+      assessment.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(assessment.dueDate)
+        ? assessment.dueDate
+        : deleteField(),
     updatedAt: serverTimestamp(),
   };
-  if (typeof assessment.scorePercent === 'number' && Number.isFinite(assessment.scorePercent)) {
-    payload.scorePercent = Math.max(0, Math.min(100, Number(assessment.scorePercent)));
-  }
-  if (assessment.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(assessment.dueDate)) {
-    payload.dueDate = assessment.dueDate;
-  }
   try {
     await updateDoc(doc(db, 'users', safeUid, 'assessments', safeId), payload);
   } catch (error) {
@@ -644,6 +666,58 @@ export async function deleteCloudAssessment(ownerId: string, assessmentId: strin
   }
 }
 
+const API_TIMEOUT_MS = 65_000;
+
+async function fetchJsonPost<T>(
+  url: string,
+  payload: unknown,
+  fallbackError: string
+): Promise<T> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify(payload),
+    });
+
+    const rawText = await response.text();
+    let data: (T & { error?: string }) | null = null;
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as T & { error?: string };
+      } catch {
+        data = null;
+      }
+    }
+
+    if (!response.ok) {
+      if (response.status === 413) {
+        throw new Error(
+          data?.error || 'The attached file or request is too large. Try a smaller file.'
+        );
+      }
+      throw new Error(data?.error || `${fallbackError} (${response.status}).`);
+    }
+
+    if (!data) {
+      throw new Error(`${fallbackError}: server returned an unexpected non-JSON response.`);
+    }
+
+    return data;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error('Request timed out while waiting for AI response. Please try again.');
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
 export async function extractNoteViaApi(payload: {
   fileName: string;
   mimeType: string;
@@ -651,16 +725,7 @@ export async function extractNoteViaApi(payload: {
   contentText?: string;
   base64Data?: string;
 }): Promise<ExtractResponse> {
-  const response = await fetch('/api/extract', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = (await response.json()) as ExtractResponse & { error?: string };
-  if (!response.ok) {
-    throw new Error(data.error || `Failed to process note (${response.status}).`);
-  }
-  return data;
+  return fetchJsonPost<ExtractResponse>('/api/extract', payload, 'Failed to process note');
 }
 
 export async function generateQuizViaApi(payload: {
@@ -671,16 +736,7 @@ export async function generateQuizViaApi(payload: {
   contentText?: string;
   base64Data?: string;
 }): Promise<QuizResponse> {
-  const response = await fetch('/api/quiz', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = (await response.json()) as QuizResponse & { error?: string };
-  if (!response.ok) {
-    throw new Error(data.error || `Failed to generate quiz (${response.status}).`);
-  }
-  return data;
+  return fetchJsonPost<QuizResponse>('/api/quiz', payload, 'Failed to generate quiz');
 }
 
 export async function generateQuantLabViaApi(payload: {
@@ -693,16 +749,11 @@ export async function generateQuantLabViaApi(payload: {
   focusFormula?: string;
   previousPrompt?: string;
 }): Promise<QuantLabResponse> {
-  const response = await fetch('/api/quant-lab', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = (await response.json()) as QuantLabResponse & { error?: string };
-  if (!response.ok) {
-    throw new Error(data.error || `Failed to generate Quant Lab problem (${response.status}).`);
-  }
-  return data;
+  return fetchJsonPost<QuantLabResponse>(
+    '/api/quant-lab',
+    payload,
+    'Failed to generate Quant Lab problem'
+  );
 }
 
 export async function solveMathViaApi(payload: {
@@ -710,16 +761,11 @@ export async function solveMathViaApi(payload: {
   imageBase64?: string;
   mimeType?: string;
 }): Promise<MathSolverResponse> {
-  const response = await fetch('/api/solve-math', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = (await response.json()) as MathSolverResponse & { error?: string };
-  if (!response.ok) {
-    throw new Error(data.error || `Failed to solve math problem (${response.status}).`);
-  }
-  return data;
+  return fetchJsonPost<MathSolverResponse>(
+    '/api/solve-math',
+    payload,
+    'Failed to solve math problem'
+  );
 }
 
 export async function generateStudyPlanViaApi(payload: {
@@ -735,16 +781,11 @@ export async function generateStudyPlanViaApi(payload: {
     topics?: string[];
   }>;
 }): Promise<StudyPlanResponse> {
-  const response = await fetch('/api/study-plan', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = (await response.json()) as StudyPlanResponse & { error?: string };
-  if (!response.ok) {
-    throw new Error(data.error || `Failed to build study plan (${response.status}).`);
-  }
-  return data;
+  return fetchJsonPost<StudyPlanResponse>(
+    '/api/study-plan',
+    payload,
+    'Failed to build study plan'
+  );
 }
 
 export async function streamStudyChat(
@@ -775,12 +816,16 @@ export async function streamStudyChat(
   });
 
   if (!response.ok) {
-    let message = `Chat request failed (${response.status}).`;
+    let message =
+      response.status === 413
+        ? 'Attached files are too large for one chat message. Try removing one or more large files.'
+        : `Chat request failed (${response.status}).`;
     try {
-      const errData = (await response.json()) as { error?: string };
+      const rawText = await response.text();
+      const errData = JSON.parse(rawText) as { error?: string };
       if (errData.error) message = errData.error;
     } catch {
-      // Ignore parse error
+      // Keep friendly status fallback
     }
     throw new Error(message);
   }

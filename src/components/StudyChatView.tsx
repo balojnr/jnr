@@ -296,15 +296,21 @@ export function StudyChatView({
 
   const handleSaveNote = async (msgId: string, text: string) => {
     if (!onSaveResponseAsNote) return;
-    await onSaveResponseAsNote(text, attachedNotes);
-    setSavedNoteMsgId(msgId);
-    window.setTimeout(() => {
-      setSavedNoteMsgId((prev) => (prev === msgId ? null : prev));
-    }, 2500);
+    setError(null);
+    try {
+      await onSaveResponseAsNote(text, attachedNotes);
+      setSavedNoteMsgId(msgId);
+      window.setTimeout(() => {
+        setSavedNoteMsgId((prev) => (prev === msgId ? null : prev));
+      }, 2500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save this response as a note.');
+    }
   };
 
   const handleMakeFlashcard = async (msgIdx: number, msgId: string, answerText: string) => {
     if (!onCreateFlashcardFromResponse) return;
+    setError(null);
     let promptText = '';
     for (let i = msgIdx - 1; i >= 0; i--) {
       if (messages[i]?.role === 'user') {
@@ -312,11 +318,15 @@ export function StudyChatView({
         break;
       }
     }
-    await onCreateFlashcardFromResponse(promptText, answerText, attachedNotes);
-    setSavedCardMsgId(msgId);
-    window.setTimeout(() => {
-      setSavedCardMsgId((prev) => (prev === msgId ? null : prev));
-    }, 2500);
+    try {
+      await onCreateFlashcardFromResponse(promptText, answerText, attachedNotes);
+      setSavedCardMsgId(msgId);
+      window.setTimeout(() => {
+        setSavedCardMsgId((prev) => (prev === msgId ? null : prev));
+      }, 2500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create a flashcard right now.');
+    }
   };
 
   return (
@@ -922,10 +932,24 @@ export function StudyChatView({
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                  const files = Array.from(e.target.files).filter(
-                    (f) => f.size <= VAULT_LIMITS.MAX_FILE_BYTES
+                  const selected = Array.from(e.target.files);
+                  const valid = selected.filter(
+                    (f) => f.size > 0 && f.size <= VAULT_LIMITS.MAX_FILE_BYTES
                   );
-                  if (files.length > 0) onAttachDeviceFiles(files);
+                  const skippedOversized = selected.filter(
+                    (f) => f.size > VAULT_LIMITS.MAX_FILE_BYTES
+                  ).length;
+                  const skippedEmpty = selected.filter((f) => f.size === 0).length;
+                  if (skippedOversized > 0) {
+                    setError(
+                      `${skippedOversized} ${skippedOversized === 1 ? 'file was' : 'files were'} skipped because files must be ${Math.round(VAULT_LIMITS.MAX_FILE_BYTES / (1024 * 1024))} MB or smaller.`
+                    );
+                  } else if (skippedEmpty > 0) {
+                    setError('Empty 0-byte files cannot be attached.');
+                  } else {
+                    setError(null);
+                  }
+                  if (valid.length > 0) onAttachDeviceFiles(valid);
                   e.target.value = '';
                 }
               }}

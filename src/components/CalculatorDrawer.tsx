@@ -323,12 +323,23 @@ export function CalculatorDrawer({ open, onClose, onAskTutor }: CalculatorDrawer
       setSolveError('Please choose a PNG, JPG, or WEBP image.');
       return;
     }
+    if (file.size > 15 * 1024 * 1024) {
+      setSolveError('Image must be 15 MB or smaller for AI Math Solver.');
+      return;
+    }
     setSolveError(null);
     const reader = new FileReader();
+    reader.onerror = () => {
+      setSolveError('Unable to read the selected image file. Please try another photo.');
+    };
     reader.onload = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       const comma = dataUrl.indexOf(',');
       const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+      if (!base64) {
+        setSolveError('The selected image could not be encoded.');
+        return;
+      }
       setImagePreview({
         dataUrl,
         base64,

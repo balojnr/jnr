@@ -246,6 +246,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      console.error('Unhandled async rejection:', event.reason);
+      event.preventDefault();
+    };
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
+    return () => window.removeEventListener('unhandledrejection', onUnhandledRejection);
+  }, []);
+
+  useEffect(() => {
     const root = document.documentElement;
     if (darkMode) {
       root.classList.add('dark');
@@ -363,9 +372,16 @@ export default function App() {
             assessments: guestScoped.assessments.length,
           });
         }
-        void ensureUserProfile(currentUser).then(() => {
-          setProfileReadyUid(currentUser.uid);
-        });
+        void ensureUserProfile(currentUser)
+          .then(() => {
+            setProfileReadyUid(currentUser.uid);
+          })
+          .catch((err) => {
+            console.warn('Cloud profile sync warning:', err);
+            setAuthError(
+              'Unable to finish connecting your cloud profile. Check your connection and try again.'
+            );
+          });
       }
     });
     return () => unsub();
@@ -660,101 +676,113 @@ export default function App() {
     setPendingShareToken(null);
 
     void (async () => {
-      const bundle = await decodeCourseShareToken(token);
-      if (!bundle) return;
-
-      const cleanCode = normalizeCourseCode(bundle.code);
-      const now = Date.now();
-      const ownerId = activeUserId;
-
-      if (!courses.some((c) => c.code.toUpperCase() === cleanCode.toUpperCase())) {
-        const courseId = generateId('course');
-        const newCourse: CourseFolder = {
-          id: courseId,
-          ownerId,
-          visibility: 'private',
-          code: cleanCode,
-          name: bundle.name || cleanCode,
-          color: bundle.color || pickCourseColor(cleanCode),
-          createdAtMs: now,
-          updatedAtMs: now,
-        };
-        if (isCloudConnected && user) {
-          await createCloudCourse(
-            user.uid,
-            newCourse.id,
-            newCourse.code,
-            newCourse.name,
-            newCourse.color
-          );
-        } else {
-          setLocalCourses((prev) =>
-            [...prev, newCourse].sort((a, b) => a.code.localeCompare(b.code))
-          );
+      try {
+        const bundle = await decodeCourseShareToken(token);
+        if (!bundle) {
+          setAuthError('That shared course link was invalid or incomplete.');
+          return;
         }
-      }
 
-      const existingKeys = new Set(
-        notes
-          .filter((n) => n.courseCode.toUpperCase() === cleanCode.toUpperCase())
-          .map((n) => `${n.title.toLowerCase()}::${n.fileName.toLowerCase()}`)
-      );
+        const cleanCode = normalizeCourseCode(bundle.code);
+        const now = Date.now();
+        const ownerId = activeUserId;
 
-      let importedCount = 0;
-      const notesToAdd: LectureNote[] = [];
+        if (!courses.some((c) => c.code.toUpperCase() === cleanCode.toUpperCase())) {
+          const courseId = generateId('course');
+          const newCourse: CourseFolder = {
+            id: courseId,
+            ownerId,
+            visibility: 'private',
+            code: cleanCode,
+            name: bundle.name || cleanCode,
+            color: bundle.color || pickCourseColor(cleanCode),
+            createdAtMs: now,
+            updatedAtMs: now,
+          };
+          if (isCloudConnected && user) {
+            await createCloudCourse(
+              user.uid,
+              newCourse.id,
+              newCourse.code,
+              newCourse.name,
+              newCourse.color
+            );
+          } else {
+            setLocalCourses((prev) =>
+              [...prev, newCourse].sort((a, b) => a.code.localeCompare(b.code))
+            );
+          }
+        }
 
-      for (let i = 0; i < bundle.notes.length; i++) {
-        const item = bundle.notes[i];
-        const key = `${item.title.toLowerCase()}::${item.fileName.toLowerCase()}`;
-        if (existingKeys.has(key)) continue;
-        existingKeys.add(key);
-
-        const noteId = generateId(`shared_${i}`);
-        const newNote: LectureNote = {
-          id: noteId,
-          ownerId,
-          visibility: 'private',
-          courseCode: cleanCode,
-          title: item.title,
-          fileName: item.fileName,
-          mimeType: item.mimeType || 'text/markdown',
-          fileSize: item.fileSize,
-          contentText: item.contentText,
-          topics: sanitizeTopics(item.topics),
-          createdAtMs: now - i * 1000,
-          updatedAtMs: now - i * 1000,
-        };
-
-        await saveFileBlob(
-          ownerId,
-          noteId,
-          new Blob([item.contentText || item.title], { type: 'text/markdown;charset=utf-8' }),
-          item.contentText
+        const existingKeys = new Set(
+          notes
+            .filter((n) => n.courseCode.toUpperCase() === cleanCode.toUpperCase())
+            .map((n) => `${n.title.toLowerCase()}::${n.fileName.toLowerCase()}`)
         );
 
-        if (isCloudConnected && user) {
-          await createCloudNote(newNote, user.uid);
-        } else {
-          notesToAdd.push(newNote);
+        let importedCount = 0;
+        const notesToAdd: LectureNote[] = [];
+
+        for (let i = 0; i < bundle.notes.length; i++) {
+          const item = bundle.notes[i];
+          const key = `${item.title.toLowerCase()}::${item.fileName.toLowerCase()}`;
+          if (existingKeys.has(key)) continue;
+          existingKeys.add(key);
+
+          const noteId = generateId(`shared_${i}`);
+          const newNote: LectureNote = {
+            id: noteId,
+            ownerId,
+            visibility: 'private',
+            courseCode: cleanCode,
+            title: item.title,
+            fileName: item.fileName,
+            mimeType: item.mimeType || 'text/markdown',
+            fileSize: item.fileSize,
+            contentText: item.contentText,
+            topics: sanitizeTopics(item.topics),
+            createdAtMs: now - i * 1000,
+            updatedAtMs: now - i * 1000,
+          };
+
+          await saveFileBlob(
+            ownerId,
+            noteId,
+            new Blob([item.contentText || item.title], { type: 'text/markdown;charset=utf-8' }),
+            item.contentText
+          );
+
+          if (isCloudConnected && user) {
+            await createCloudNote(newNote, user.uid);
+          } else {
+            notesToAdd.push(newNote);
+          }
+          importedCount++;
         }
-        importedCount++;
+
+        if (notesToAdd.length > 0 && !isCloudConnected) {
+          setLocalNotes((prev) => [...notesToAdd, ...prev]);
+        }
+
+        setActiveTab('library');
+        setLibraryFilter(cleanCode);
+        setSharedImportBanner(
+          importedCount > 0
+            ? `Imported ${cleanCode} (${importedCount} ${importedCount === 1 ? 'note' : 'notes'}) into your private vault.`
+            : `Opened ${cleanCode} course folder.`
+        );
+      } catch (err) {
+        console.warn('Shared course import error:', err);
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to import this shared course right now. Please try again.'
+        );
+      } finally {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('courseShare');
+        window.history.replaceState({}, '', cleanUrl.toString());
       }
-
-      if (notesToAdd.length > 0 && !isCloudConnected) {
-        setLocalNotes((prev) => [...notesToAdd, ...prev]);
-      }
-
-      setActiveTab('library');
-      setLibraryFilter(cleanCode);
-      setSharedImportBanner(
-        importedCount > 0
-          ? `Imported ${cleanCode} (${importedCount} ${importedCount === 1 ? 'note' : 'notes'}) into your private vault.`
-          : `Opened ${cleanCode} course folder.`
-      );
-
-      const cleanUrl = new URL(window.location.href);
-      cleanUrl.searchParams.delete('courseShare');
-      window.history.replaceState({}, '', cleanUrl.toString());
     })();
   }, [authReady, pendingShareToken, isCloudConnected, user, profileReadyUid, activeUserId, courses, notes]);
 
@@ -842,6 +870,11 @@ export default function App() {
     const cleanCode = normalizeCourseCode(patch.courseCode);
     const now = Date.now();
 
+    if (isCloudConnected && user && profileReadyUid !== user.uid) {
+      await ensureUserProfile(user);
+      setProfileReadyUid(user.uid);
+    }
+
     const existingCourse = courses.find(
       (c) => c.code.toUpperCase() === cleanCode.toUpperCase()
     );
@@ -877,7 +910,15 @@ export default function App() {
       updatedAtMs: now,
     };
 
-    setLocalNotes((prev) => prev.map((n) => (n.id === note.id ? updatedNote : n)));
+    if (isCloudConnected && user) {
+      await updateCloudNote(user.uid, note.id, {
+        ...patch,
+        courseCode: cleanCode,
+      });
+    } else {
+      setLocalNotes((prev) => prev.map((n) => (n.id === note.id ? updatedNote : n)));
+    }
+
     setReaderNote((prev) => (prev && prev.id === note.id ? updatedNote : prev));
     setChatAttachments((prev) =>
       prev.map((att) =>
@@ -891,22 +932,22 @@ export default function App() {
           : att
       )
     );
-
-    if (isCloudConnected && user) {
-      await updateCloudNote(user.uid, note.id, {
-        ...patch,
-        courseCode: cleanCode,
-      });
-    }
   };
 
   const handleDeleteNote = async (note: LectureNote) => {
-    await deleteFileBlob(activeUserId, note.id);
-    setChatAttachments((prev) => prev.filter((a) => a.id !== note.id));
-    if (isCloudConnected && user) {
-      await deleteCloudNote(user.uid, note);
-    } else {
-      setLocalNotes((prev) => prev.filter((n) => n.id !== note.id));
+    try {
+      if (isCloudConnected && user) {
+        await deleteCloudNote(user.uid, note);
+      } else {
+        setLocalNotes((prev) => prev.filter((n) => n.id !== note.id));
+      }
+      await deleteFileBlob(activeUserId, note.id);
+      setChatAttachments((prev) => prev.filter((a) => a.id !== note.id));
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Unable to delete this note right now.'
+      );
+      throw err;
     }
   };
 
@@ -965,7 +1006,10 @@ export default function App() {
           : prev
       );
       if (passed && isCloudConnected && user) {
-        void markCloudNoteMastered(user.uid, note.id, score, total);
+        void markCloudNoteMastered(user.uid, note.id, score, total).catch((err) => {
+          console.warn('Mastery sync warning:', err);
+          setAuthError('Quiz saved on this device, but cloud mastery sync failed.');
+        });
       }
     },
     [activeUserId, isCloudConnected, user]
@@ -1064,7 +1108,10 @@ export default function App() {
       }
       setLocalChats((prev) => prev.filter((s) => s.id !== chatId));
       if (isCloudConnected && user) {
-        void deleteCloudChatSession(user.uid, chatId);
+        void deleteCloudChatSession(user.uid, chatId).catch((err) => {
+          console.warn('Delete chat sync warning:', err);
+          setAuthError('Removed chat on this device, but cloud deletion could not complete.');
+        });
       }
     },
     [activeChatId, isCloudConnected, user]
@@ -1079,9 +1126,14 @@ export default function App() {
     async (note: LectureNote) => {
       let base64Data: string | undefined;
       if (!note.contentText || note.contentText.trim().length < 20) {
-        const blob = await resolveNoteBlob(activeUserId, isCloudConnected, note);
-        if (blob) {
-          base64Data = await readBlobAsBase64(blob);
+        try {
+          const blob = await resolveNoteBlob(activeUserId, isCloudConnected, note);
+          if (blob) {
+            base64Data = await readBlobAsBase64(blob);
+          }
+        } catch (err) {
+          console.warn('Attach library note warning:', err);
+          setAuthError('Unable to read the original file for this note. Attaching its text summary instead.');
         }
       }
 
@@ -1138,30 +1190,35 @@ export default function App() {
   const handleAttachDeviceFiles = useCallback(async (files: FileList | File[]) => {
     const fileArray = Array.from(files);
     for (const file of fileArray) {
-      const attId = generateId('device');
-      let contentText: string | undefined;
-      let base64Data: string | undefined;
+      try {
+        const attId = generateId('device');
+        let contentText: string | undefined;
+        let base64Data: string | undefined;
 
-      if (isPlainTextFile(file)) {
-        contentText = await file.text();
-      } else {
-        base64Data = await readBlobAsBase64(file);
+        if (isPlainTextFile(file)) {
+          contentText = await file.text();
+        } else {
+          base64Data = await readBlobAsBase64(file);
+        }
+
+        setChatAttachments((prev) => [
+          ...prev,
+          {
+            id: attId,
+            title: file.name.replace(/\.[^/.]+$/, '') || file.name,
+            courseCode: 'Uploaded',
+            fileName: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            fileSize: file.size,
+            contentText,
+            base64Data,
+            source: 'device',
+          },
+        ]);
+      } catch (err) {
+        console.warn('Attach device file warning:', err);
+        setAuthError(`Could not read "${file.name}". Please check the file and try again.`);
       }
-
-      setChatAttachments((prev) => [
-        ...prev,
-        {
-          id: attId,
-          title: file.name.replace(/\.[^/.]+$/, '') || file.name,
-          courseCode: 'Uploaded',
-          fileName: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          fileSize: file.size,
-          contentText,
-          base64Data,
-          source: 'device',
-        },
-      ]);
     }
   }, []);
 
@@ -1279,11 +1336,11 @@ export default function App() {
   );
 
   const handleToggleTodo = useCallback(
-    (todo: StudyTodoItem) => {
+    async (todo: StudyTodoItem) => {
       const nextCompleted = !todo.completed;
       const now = Date.now();
       if (isCloudConnected && user) {
-        void toggleCloudTodo(user.uid, todo.id, nextCompleted);
+        await toggleCloudTodo(user.uid, todo.id, nextCompleted);
       } else {
         setLocalTodos((prev) =>
           prev.map((t) =>
@@ -1303,9 +1360,9 @@ export default function App() {
   );
 
   const handleDeleteTodo = useCallback(
-    (todo: StudyTodoItem) => {
+    async (todo: StudyTodoItem) => {
       if (isCloudConnected && user) {
-        void deleteCloudTodo(user.uid, todo.id);
+        await deleteCloudTodo(user.uid, todo.id);
       } else {
         setLocalTodos((prev) => prev.filter((t) => t.id !== todo.id));
       }
@@ -1602,6 +1659,13 @@ export default function App() {
       setGuestPendingCounts(null);
       setSharedImportBanner(
         'Moved your guest notes, AI chats, flashcards, grades, and tasks into your Google account.'
+      );
+    } catch (err) {
+      console.warn('Guest import error:', err);
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to move all guest items to your Google account right now. Your guest items remain saved on this device.'
       );
     } finally {
       setImportingGuest(false);
@@ -1926,7 +1990,7 @@ export default function App() {
             onAskAIWithNote={(note) => void handleAskAIWithNote(note)}
             onOpenPractice={(note, mode) => setPracticeState({ note, mode })}
             onExamCramCourse={(code) => void handleExamCramCourse(code)}
-            onDeleteNote={(note) => void handleDeleteNote(note)}
+            onDeleteNote={handleDeleteNote}
             onOpenFlashcards={(courseCode) =>
               setFlashcardsModalState({ open: true, courseCode, note: null })
             }

@@ -66,6 +66,7 @@ export function DocumentReaderModal({
   const [marginDraft, setMarginDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!note) return;
@@ -79,6 +80,7 @@ export function DocumentReaderModal({
 
     setViewMode(isBinaryPreview ? 'original' : 'readable');
     setEditing(false);
+    setSaveError(null);
     setEditTitle(note.title);
     setEditCourse(note.courseCode);
     setEditContent(note.contentText || '');
@@ -94,6 +96,13 @@ export function DocumentReaderModal({
           url = URL.createObjectURL(blob);
           setBlobUrl(url);
         } else if (note.contentText) {
+          const fallbackBlob = new Blob([note.contentText], { type: 'text/markdown;charset=utf-8' });
+          url = URL.createObjectURL(fallbackBlob);
+          setBlobUrl(url);
+        }
+      })
+      .catch(() => {
+        if (!revoked && note.contentText) {
           const fallbackBlob = new Blob([note.contentText], { type: 'text/markdown;charset=utf-8' });
           url = URL.createObjectURL(fallbackBlob);
           setBlobUrl(url);
@@ -139,6 +148,7 @@ export function DocumentReaderModal({
   const handleSaveEdits = async () => {
     if (!onUpdateNote || saving) return;
     setSaving(true);
+    setSaveError(null);
     try {
       await onUpdateNote(note, {
         courseCode: normalizeCourseCode(editCourse || note.courseCode),
@@ -150,6 +160,8 @@ export function DocumentReaderModal({
       setEditing(false);
       setSavedFlag(true);
       window.setTimeout(() => setSavedFlag(false), 2000);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Unable to save changes right now.');
     } finally {
       setSaving(false);
     }
@@ -348,6 +360,21 @@ export function DocumentReaderModal({
 
         {/* Document Content Body */}
         <div className="flex-1 min-h-0 overflow-y-auto bg-slate-50/50 dark:bg-slate-950/40 p-5 sm:p-8">
+          {saveError && (
+            <div
+              role="alert"
+              className="max-w-3xl mx-auto mb-4 px-3.5 py-2.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2"
+            >
+              <span>{saveError}</span>
+              <button
+                type="button"
+                onClick={() => setSaveError(null)}
+                className="underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {viewMode === 'margin' ? (
             <div className="max-w-3xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">

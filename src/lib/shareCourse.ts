@@ -72,36 +72,57 @@ export async function encodeCourseShareToken(
   course: CourseFolder,
   courseNotes: LectureNote[]
 ): Promise<string> {
-  const cappedNotes = courseNotes.slice(0, 20);
-  const totalBudget = 24000;
-  const perNoteBudget = Math.max(900, Math.floor(totalBudget / Math.max(1, cappedNotes.length)));
+  const MAX_SAFE_TOKEN_LEN = 7400;
+  let noteLimit = Math.min(20, courseNotes.length);
+  let totalBudget = 16000;
 
-  const compact: CompactSharedPayload = {
-    v: 1,
-    c: course.code,
-    n: course.name || course.code,
-    k: course.color || '#2563EB',
-    d: cappedNotes.map((note) => ({
-      t: note.title,
-      f: note.fileName,
-      m: note.mimeType || 'text/markdown',
-      s: note.fileSize,
-      x: (note.contentText || '').slice(0, perNoteBudget),
-      g: Array.isArray(note.topics) ? note.topics.slice(0, 6) : [],
-    })),
-  };
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const cappedNotes = courseNotes.slice(0, noteLimit);
+    const perNoteBudget = Math.max(
+      240,
+      Math.floor(totalBudget / Math.max(1, cappedNotes.length))
+    );
 
-  const jsonBytes = new TextEncoder().encode(JSON.stringify(compact));
+    const compact: CompactSharedPayload = {
+      v: 1,
+      c: course.code,
+      n: course.name || course.code,
+      k: course.color || '#2563EB',
+      d: cappedNotes.map((note) => ({
+        t: note.title.slice(0, 140),
+        f: note.fileName.slice(0, 180),
+        m: note.mimeType || 'text/markdown',
+        s: note.fileSize,
+        x: (note.contentText || '').slice(0, perNoteBudget),
+        g: Array.isArray(note.topics) ? note.topics.slice(0, 5) : [],
+      })),
+    };
 
-  if (typeof CompressionStream !== 'undefined') {
-    try {
-      const compressed = await compressDeflateRaw(jsonBytes);
-      return `z_${bytesToBase64Url(compressed)}`;
-    } catch {
-      // Fallback to uncompressed base64url
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(compact));
+    let token: string;
+
+    if (typeof CompressionStream !== 'undefined') {
+      try {
+        const compressed = await compressDeflateRaw(jsonBytes);
+        token = `z_${bytesToBase64Url(compressed)}`;
+      } catch {
+        token = `p_${bytesToBase64Url(jsonBytes)}`;
+      }
+    } else {
+      token = `p_${bytesToBase64Url(jsonBytes)}`;
+    }
+
+    if (token.length <= MAX_SAFE_TOKEN_LEN || attempt === 4) {
+      return token;
+    }
+
+    totalBudget = Math.floor(totalBudget * 0.55);
+    if (attempt >= 2 && noteLimit > 8) {
+      noteLimit = Math.max(8, Math.floor(noteLimit * 0.7));
     }
   }
-  return `p_${bytesToBase64Url(jsonBytes)}`;
+
+  return '';
 }
 
 export async function decodeCourseShareToken(token: string): Promise<SharedCourseBundle | null> {

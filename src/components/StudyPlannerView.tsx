@@ -56,8 +56,8 @@ interface StudyPlannerViewProps {
       priority: TodoPriority;
     }>
   ) => Promise<void> | void;
-  onToggleTodo: (todo: StudyTodoItem) => void;
-  onDeleteTodo: (todo: StudyTodoItem) => void;
+  onToggleTodo: (todo: StudyTodoItem) => Promise<void> | void;
+  onDeleteTodo: (todo: StudyTodoItem) => Promise<void> | void;
   onOpenNote: (note: LectureNote) => void;
 }
 
@@ -113,6 +113,7 @@ export function StudyPlannerView({
   const [durationMinutes, setDurationMinutes] = useState(30);
   const [priority, setPriority] = useState<TodoPriority>('medium');
   const [savingTask, setSavingTask] = useState(false);
+  const [taskError, setTaskError] = useState<string | null>(null);
 
   // AI Study Schedule Builder
   const defaultExamDate = useMemo(() => {
@@ -247,6 +248,7 @@ export function StudyPlannerView({
 
     const linkedNote = selectedNoteId ? noteMap.get(selectedNoteId) : undefined;
     setSavingTask(true);
+    setTaskError(null);
     try {
       await onAddTodo({
         title: cleanTitle,
@@ -264,6 +266,8 @@ export function StudyPlannerView({
       setTaskNotes('');
       setStartTime('');
       setSelectedNoteId('');
+    } catch (err) {
+      setTaskError(err instanceof Error ? err.message : 'Unable to save study task.');
     } finally {
       setSavingTask(false);
     }
@@ -281,8 +285,11 @@ export function StudyPlannerView({
           ? notes
           : notes.filter((n) => n.courseCode.toUpperCase() === planCourse.toUpperCase());
 
+      const safeExamDate = examDate && examDate >= todayKey ? examDate : todayKey;
+      if (safeExamDate !== examDate) setExamDate(safeExamDate);
+
       const response = await generateStudyPlanViaApi({
-        examDate: examDate || todayKey,
+        examDate: safeExamDate,
         todayDate: todayKey,
         courseCode: planCourse === 'ALL' ? undefined : planCourse,
         hoursPerDay,
@@ -789,6 +796,22 @@ export function StudyPlannerView({
             )}
           </div>
 
+          {taskError && (
+            <div
+              role="alert"
+              className="px-4 py-2.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3"
+            >
+              <span>{taskError}</span>
+              <button
+                type="button"
+                onClick={() => setTaskError(null)}
+                className="underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {/* Empty State or Time-Blocked Schedule */}
           {visibleTodos.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center space-y-3">
@@ -845,7 +868,16 @@ export function StudyPlannerView({
                             <div className="flex items-start gap-3 min-w-0 flex-1">
                               <button
                                 type="button"
-                                onClick={() => onToggleTodo(item)}
+                                onClick={() => {
+                                  setTaskError(null);
+                                  void Promise.resolve(onToggleTodo(item)).catch((err) => {
+                                    setTaskError(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Unable to update study task.'
+                                    );
+                                  });
+                                }}
                                 aria-label={
                                   item.completed
                                     ? `Mark ${item.title} incomplete`
@@ -940,7 +972,16 @@ export function StudyPlannerView({
                               )}
                               <button
                                 type="button"
-                                onClick={() => onDeleteTodo(item)}
+                                onClick={() => {
+                                  setTaskError(null);
+                                  void Promise.resolve(onDeleteTodo(item)).catch((err) => {
+                                    setTaskError(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Unable to delete study task.'
+                                    );
+                                  });
+                                }}
                                 aria-label={`Delete ${item.title}`}
                                 className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
                               >

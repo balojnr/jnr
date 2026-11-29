@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDropzone, type FileRejection } from 'react-dropzone';
 import { FileText, Loader2, Upload, X } from 'lucide-react';
 import { extractNoteViaApi } from '../lib/vaultService';
@@ -63,16 +63,19 @@ export function UploadNoteModal({
   const [publishing, setPublishing] = useState(false);
   const [statusText, setStatusText] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    setMode('upload');
-    setCourseCode(defaultCourseCode || courses[0]?.code || '');
-    setTitle('');
-    setSelectedFile(null);
-    setWrittenBody('');
-    setError(null);
-    setStatusText('');
+    if (open && !wasOpenRef.current) {
+      setMode('upload');
+      setCourseCode(defaultCourseCode || courses[0]?.code || '');
+      setTitle('');
+      setSelectedFile(null);
+      setWrittenBody('');
+      setError(null);
+      setStatusText('');
+    }
+    wasOpenRef.current = open;
   }, [open, defaultCourseCode, courses]);
 
   useEffect(() => {
@@ -158,6 +161,11 @@ export function UploadNoteModal({
       return;
     }
 
+    if (selectedFile.size === 0) {
+      setError('The selected file is empty (0 bytes). Please choose a valid lecture file.');
+      return;
+    }
+
     setPublishing(true);
     setError(null);
 
@@ -168,6 +176,9 @@ export function UploadNoteModal({
 
       if (isPlainTextFile(selectedFile)) {
         contentText = await selectedFile.text();
+        if (!contentText.trim()) {
+          throw new Error('This text file contains no readable text.');
+        }
       } else {
         base64Data = await readFileAsBase64(selectedFile);
       }
@@ -176,15 +187,28 @@ export function UploadNoteModal({
       const slowTimer = window.setTimeout(() => {
         setStatusText('Finishing text extraction...');
       }, 1500);
-      let extracted;
+
+      let extractedTitle =
+        title.trim() || selectedFile.name.replace(/\.[^/.]+$/, '') || 'Lecture Note';
+      let extractedTopics: string[] = [];
+      let extractedBody = contentText || '';
+
       try {
-        extracted = await extractNoteViaApi({
+        const extracted = await extractNoteViaApi({
           fileName: selectedFile.name,
           mimeType: selectedFile.type || 'application/octet-stream',
           title: title.trim() || undefined,
           contentText,
           base64Data,
         });
+        extractedTitle = title.trim() || extracted.title || extractedTitle;
+        extractedTopics = extracted.topics || [];
+        extractedBody = extracted.contentText || contentText || '';
+      } catch (apiErr) {
+        // Plain-text files already have full text locally; save gracefully if AI metadata service is busy
+        if (!contentText || !contentText.trim()) {
+          throw apiErr;
+        }
       } finally {
         window.clearTimeout(slowTimer);
       }
@@ -193,9 +217,9 @@ export function UploadNoteModal({
       await onPublish({
         file: selectedFile,
         courseCode: cleanCode,
-        title: title.trim() || extracted.title,
-        topics: extracted.topics,
-        contentText: extracted.contentText || contentText || '',
+        title: extractedTitle,
+        topics: extractedTopics,
+        contentText: extractedBody,
       });
 
       onClose();

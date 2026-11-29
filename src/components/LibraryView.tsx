@@ -49,7 +49,7 @@ interface LibraryViewProps {
   onAskAIWithNote: (note: LectureNote) => void;
   onOpenPractice: (note: LectureNote, mode: PracticeMode) => void;
   onExamCramCourse: (courseCode: string) => void;
-  onDeleteNote: (note: LectureNote) => void;
+  onDeleteNote: (note: LectureNote) => Promise<void> | void;
   onOpenFlashcards: (courseCode?: string) => void;
   onOpenGradebook: (courseCode?: string) => void;
 }
@@ -86,6 +86,7 @@ export function LibraryView({
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedCourseCode, setCopiedCourseCode] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const courseMap = useMemo(
     () => new Map(courses.map((c) => [c.code.toUpperCase(), c])),
@@ -178,39 +179,53 @@ export function LibraryView({
   }, [notes, filter, searchQuery, courseMap, recentThresholdMs]);
 
   const handleDirectDownload = async (note: LectureNote) => {
-    const resolvedBlob = await resolveNoteBlob(storageUserId, isCloudConnected, note);
-    const blob =
-      resolvedBlob ||
-      new Blob([note.contentText || note.title], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = note.fileName;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setActionError(null);
+    try {
+      const resolvedBlob = await resolveNoteBlob(storageUserId, isCloudConnected, note);
+      const blob =
+        resolvedBlob ||
+        new Blob([note.contentText || note.title], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = note.fileName || `${note.title}.txt`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to download this file right now.'
+      );
+    }
   };
 
   const handleShareCourseLink = async (course: CourseFolder) => {
-    const stats = courseStats.get(course.code.toUpperCase());
-    const shareUrl = await buildCourseShareUrl(course, stats?.notes || []);
+    setActionError(null);
     try {
-      await navigator.clipboard.writeText(shareUrl);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = shareUrl;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      textarea.remove();
+      const stats = courseStats.get(course.code.toUpperCase());
+      const shareUrl = await buildCourseShareUrl(course, stats?.notes || []);
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+      } catch {
+        const textarea = document.createElement('textarea');
+        textarea.value = shareUrl;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+      }
+      setCopiedCourseCode(course.code.toUpperCase());
+      window.setTimeout(() => {
+        setCopiedCourseCode((prev) => (prev === course.code.toUpperCase() ? null : prev));
+      }, 2600);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to generate a share link for this course.'
+      );
     }
-    setCopiedCourseCode(course.code.toUpperCase());
-    window.setTimeout(() => {
-      setCopiedCourseCode((prev) => (prev === course.code.toUpperCase() ? null : prev));
-    }, 2600);
   };
 
   const activeCourse =
@@ -469,6 +484,22 @@ export function LibraryView({
               </button>
             </div>
           </div>
+
+          {actionError && (
+            <div
+              role="alert"
+              className="px-4 py-2.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3"
+            >
+              <span>{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                className="underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {/* Course Readiness & Course Rep 1-Link Share Header */}
           {activeCourse && activeCourseStats ? (
@@ -806,7 +837,14 @@ export function LibraryView({
                               type="button"
                               onClick={() => {
                                 setConfirmDeleteId(null);
-                                onDeleteNote(note);
+                                setActionError(null);
+                                void Promise.resolve(onDeleteNote(note)).catch((err) => {
+                                  setActionError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Unable to delete this note right now.'
+                                  );
+                                });
                               }}
                               className="px-2.5 py-1 text-xs rounded bg-red-600 text-white hover:bg-red-700 cursor-pointer"
                             >

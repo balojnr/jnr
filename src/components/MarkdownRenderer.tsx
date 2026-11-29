@@ -78,6 +78,25 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
               {children}
             </td>
           ),
+          a: ({ href, children }) => {
+            const safeHref =
+              typeof href === 'string' && /^(https?:|mailto:|#)/i.test(href.trim())
+                ? href.trim()
+                : undefined;
+            if (!safeHref) {
+              return <span className="underline text-slate-600 dark:text-slate-300">{children}</span>;
+            }
+            return (
+              <a
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-blue-600 dark:text-blue-400 underline hover:opacity-80"
+              >
+                {children}
+              </a>
+            );
+          },
         }}
       >
         {content}

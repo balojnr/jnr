@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
@@ -201,6 +201,35 @@ function formatGeminiError(error: unknown): { status: number; message: string } 
     status: 500,
     message: raw || 'Unexpected server error while communicating with Gemini.',
   };
+}
+
+function parseGeminiJson<T>(rawText: string | undefined, contextLabel: string): T {
+  const cleaned = (rawText ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!cleaned) {
+    throw new Error(`503 Empty response from AI while generating ${contextLabel}. Please retry.`);
+  }
+
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        // Fall through to retryable error
+      }
+    }
+    throw new Error(
+      `503 AI response format was incomplete while generating ${contextLabel}. Please retry.`
+    );
+  }
 }
 
 /**
@@ -409,12 +438,85 @@ function formatVerifiedNumber(val: number, isCurrency: boolean): string {
   });
 }
 
+function cleanWordDocumentXml(xml: string): string {
+  return xml
+    .replace(/<\/w:p>/g, '\n')
+    .replace(/<w:tab\/>/g, '\t')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 /**
- * Pure Node.js DOCX XML text extractor using built-in zlib (no third-party parsers).
+ * Pure Node.js DOCX XML text extractor using built-in zlib.
+ * Reads ZIP Central Directory first (supporting bit-3 Data Descriptor DOCX files from Google Docs/Pages/LibreOffice)
+ * and falls back to sequential Local File Header scanning.
  */
 function extractDocxTextFromBase64(base64Data: string): string {
   try {
     const buf = Buffer.from(base64Data, 'base64');
+    if (buf.length < 30) return '';
+
+    // 1. Scan ZIP End of Central Directory (PK\x05\x06) from the tail
+    const searchStart = Math.max(0, buf.length - 65558);
+    let eocdOffset = -1;
+    for (let pos = buf.length - 22; pos >= searchStart; pos--) {
+      if (
+        buf[pos] === 0x50 &&
+        buf[pos + 1] === 0x4b &&
+        buf[pos + 2] === 0x05 &&
+        buf[pos + 3] === 0x06
+      ) {
+        eocdOffset = pos;
+        break;
+      }
+    }
+
+    if (eocdOffset >= 0) {
+      const cdSize = buf.readUInt32LE(eocdOffset + 12);
+      const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+      const cdEnd = Math.min(buf.length, cdOffset + cdSize);
+      let cursor = cdOffset;
+
+      while (cursor + 46 <= cdEnd) {
+        if (
+          buf[cursor] !== 0x50 ||
+          buf[cursor + 1] !== 0x4b ||
+          buf[cursor + 2] !== 0x01 ||
+          buf[cursor + 3] !== 0x02
+        ) {
+          break;
+        }
+        const compression = buf.readUInt16LE(cursor + 10);
+        const compressedSize = buf.readUInt32LE(cursor + 20);
+        const nameLen = buf.readUInt16LE(cursor + 28);
+        const extraLen = buf.readUInt16LE(cursor + 30);
+        const commentLen = buf.readUInt16LE(cursor + 32);
+        const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+        const entryName = buf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
+
+        if (entryName === 'word/document.xml' && compressedSize > 0 && localHeaderOffset + 30 <= buf.length) {
+          const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+          const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+          const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+          const dataEnd = dataStart + compressedSize;
+          if (dataEnd <= buf.length) {
+            const compressedSlice = buf.subarray(dataStart, dataEnd);
+            const xmlBuf =
+              compression === 0 ? compressedSlice : zlib.inflateRawSync(compressedSlice);
+            return cleanWordDocumentXml(xmlBuf.toString('utf8'));
+          }
+        }
+        cursor += 46 + nameLen + extraLen + commentLen;
+      }
+    }
+
+    // 2. Fallback: sequential Local File Header scan
     let offset = 0;
     while (offset + 30 <= buf.length) {
       if (
@@ -439,18 +541,7 @@ function extractDocxTextFromBase64(base64Data: string): string {
         const compressedSlice = buf.subarray(dataStart, dataEnd);
         const xmlBuf =
           compression === 0 ? compressedSlice : zlib.inflateRawSync(compressedSlice);
-        const xml = xmlBuf.toString('utf8');
-        return xml
-          .replace(/<\/w:p>/g, '\n')
-          .replace(/<w:tab\/>/g, '\t')
-          .replace(/<[^>]+>/g, '')
-          .replace(/&amp;/g, '&')
-          .replace(/&lt;/g, '<')
-          .replace(/&gt;/g, '>')
-          .replace(/&quot;/g, '"')
-          .replace(/&apos;/g, "'")
-          .replace(/\n{3,}/g, '\n\n')
-          .trim();
+        return cleanWordDocumentXml(xmlBuf.toString('utf8'));
       }
 
       if (compressedSize === 0 && (buf.readUInt16LE(offset + 6) & 0x08) !== 0) {
@@ -627,7 +718,7 @@ async function startServer() {
           })
         );
 
-        const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+        const parsed = parseGeminiJson<Record<string, unknown>>(response.text, 'note metadata');
         extractedTitle =
           customTitle ||
           (typeof parsed.title === 'string' && parsed.title.trim()
@@ -685,7 +776,7 @@ async function startServer() {
           })
         );
 
-        const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+        const parsed = parseGeminiJson<Record<string, unknown>>(response.text, 'note transcription');
         extractedTitle =
           customTitle ||
           (typeof parsed.title === 'string' && parsed.title.trim()
@@ -773,7 +864,7 @@ async function startServer() {
         })
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = parseGeminiJson<{
         questions?: Array<{
           id?: string;
           question?: string;
@@ -781,7 +872,7 @@ async function startServer() {
           correctIndex?: number;
           explanation?: string;
         }>;
-      };
+      }>(response.text, 'quiz');
 
       const questions = (Array.isArray(parsed.questions) ? parsed.questions : [])
         .slice(0, 5)
@@ -934,18 +1025,18 @@ async function startServer() {
         REASONING_MODEL_CHAIN
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = parseGeminiJson<{
         problem?: {
           expectedAnswer?: string;
           numericAnswer?: number;
           numericExpression?: string;
           targetUnit?: string;
         };
-      } & Record<string, unknown>;
+      } & Record<string, unknown>>(response.text, 'practice calculation');
 
       if (parsed.problem?.numericExpression) {
         const verified = evaluateSafeMathFormula(parsed.problem.numericExpression);
-        if (verified !== null) {
+        if (verified !== null && Number.isFinite(verified)) {
           const rounded = Number(verified.toFixed(2));
           parsed.problem.numericAnswer = rounded;
           const unit = (parsed.problem.targetUnit || '').trim();
@@ -1055,12 +1146,12 @@ async function startServer() {
         REASONING_MODEL_CHAIN
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = parseGeminiJson<{
         finalAnswer?: string;
         verificationExpression?: string;
         answerUnit?: string;
         steps?: Array<{ stepNumber: number; title: string; expression: string; explanation: string }>;
-      } & Record<string, unknown>;
+      } & Record<string, unknown>>(response.text, 'math solution');
 
       if (typeof parsed.verificationExpression === 'string' && parsed.verificationExpression.trim()) {
         const verified = evaluateSafeMathFormula(parsed.verificationExpression);
@@ -1128,7 +1219,8 @@ async function startServer() {
         typeof body.examDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.examDate)
           ? body.examDate
           : todayDate;
-      const hoursPerDay = Math.max(1, Math.min(8, Number(body.hoursPerDay || 2)));
+      const rawHours = Number(body.hoursPerDay);
+      const hoursPerDay = Math.max(1, Math.min(8, Number.isFinite(rawHours) ? rawHours : 2));
       const notesList = Array.isArray(body.notes) ? body.notes.slice(0, 25) : [];
 
       const ai = getGenAIClient();
@@ -1202,10 +1294,10 @@ async function startServer() {
         })
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = parseGeminiJson<{
         planSummary?: string;
         tasks?: Array<Record<string, unknown>>;
-      };
+      }>(response.text, 'study plan');
 
       const validSlots = new Set(['morning', 'afternoon', 'evening', 'anytime']);
       const validPriorities = new Set(['high', 'medium', 'low']);
@@ -1215,6 +1307,8 @@ async function startServer() {
         const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayDate;
         const rawSlot = typeof t.timeSlot === 'string' ? t.timeSlot.toLowerCase() : 'anytime';
         const rawPriority = typeof t.priority === 'string' ? t.priority.toLowerCase() : 'medium';
+        const rawDuration = Number(t.durationMinutes);
+        const safeDuration = Number.isFinite(rawDuration) ? rawDuration : 30;
 
         return {
           title: String(t.title || 'Study session').slice(0, 140),
@@ -1224,7 +1318,7 @@ async function startServer() {
           noteTitle: typeof t.noteTitle === 'string' && t.noteTitle.trim() ? t.noteTitle.trim().slice(0, 160) : undefined,
           scheduledDate: safeDate,
           timeSlot: validSlots.has(rawSlot) ? rawSlot : 'anytime',
-          durationMinutes: Math.max(15, Math.min(180, Math.round(Number(t.durationMinutes || 30)))),
+          durationMinutes: Math.max(15, Math.min(180, Math.round(safeDuration))),
           priority: validPriorities.has(rawPriority) ? rawPriority : 'medium',
         };
       });
@@ -1243,9 +1337,18 @@ async function startServer() {
    * Conversational AI Study Companion endpoint with real Server-Sent Events (SSE) streaming.
    */
   app.post('/api/chat', async (req: Request, res: Response) => {
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+    });
+
     try {
       const body = req.body as ChatRequestBody;
-      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+      const messages = rawMessages.filter(
+        (m): m is ChatMessageInput =>
+          Boolean(m) && typeof m.text === 'string' && m.text.trim().length > 0
+      );
       const attachments = Array.isArray(body.attachments) ? body.attachments : [];
       const isExamCram = Boolean(body.examCramMode) || attachments.length > 1;
 
@@ -1266,7 +1369,7 @@ async function startServer() {
           parts.push(...attachmentParts);
           attachedOnce = true;
         }
-        parts.push({ text: msg.text });
+        parts.push({ text: msg.text.slice(0, 20000) });
         return {
           role: msg.role === 'assistant' ? 'model' : 'user',
           parts,
@@ -1278,6 +1381,11 @@ async function startServer() {
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
+
+      const safeWriteEvent = (payload: Record<string, unknown>) => {
+        if (clientClosed || res.writableEnded || res.destroyed) return;
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      };
 
       const instructionParts = [
         'You are a warm, brilliant, encouraging senior university tutor inside KlasVault.',
@@ -1309,31 +1417,58 @@ async function startServer() {
           });
 
           for await (const chunk of stream) {
+            if (clientClosed || res.writableEnded) break;
             const delta = chunk.text;
             if (delta) {
               streamedAny = true;
-              res.write(`data: ${JSON.stringify({ text: delta })}\n\n`);
+              safeWriteEvent({ text: delta });
             }
           }
         },
         (statusMessage) => {
           if (!streamedAny) {
-            res.write(`data: ${JSON.stringify({ status: statusMessage })}\n\n`);
+            safeWriteEvent({ status: statusMessage });
           }
         }
       );
 
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-      res.end();
+      safeWriteEvent({ done: true });
+      if (!res.writableEnded) res.end();
     } catch (error) {
       const formatted = formatGeminiError(error);
       if (!res.headersSent) {
         res.status(formatted.status).json({ error: formatted.message });
-      } else {
+      } else if (!res.writableEnded && !res.destroyed) {
         res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
         res.end();
       }
     }
+  });
+
+  // Always return clean JSON for Express body-parser / API errors instead of HTML error pages
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const errObj = err as { type?: string; status?: number; message?: string };
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({
+        error: 'The uploaded files or attachments are too large for a single request. Try smaller files or fewer attachments at once.',
+      });
+      return;
+    }
+    if (errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
+      res.status(400).json({ error: 'Invalid JSON request payload.' });
+      return;
+    }
+    if (req.path.startsWith('/api/')) {
+      res.status(errObj?.status || 500).json({
+        error: errObj?.message || 'Unexpected server error.',
+      });
+      return;
+    }
+    next(err);
   });
 
   if (process.env.NODE_ENV !== 'production') {

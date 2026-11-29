@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Award,
   Calculator,
@@ -81,6 +81,8 @@ export function PracticeModal({
   const [checkResult, setCheckResult] = useState<'idle' | 'correct' | 'incorrect'>('idle');
   const [showHint, setShowHint] = useState(false);
   const [revealedSteps, setRevealedSteps] = useState(0);
+  const quizRequestSeqRef = useRef(0);
+  const quantRequestSeqRef = useRef(0);
 
   const resolveNotePayload = useCallback(async (targetNote: LectureNote) => {
     let base64Data: string | undefined;
@@ -102,6 +104,7 @@ export function PracticeModal({
 
   const loadQuiz = useCallback(
     async (targetNote: LectureNote) => {
+      const reqId = ++quizRequestSeqRef.current;
       setQuizLoading(true);
       setQuizError(null);
       setQuizStatus('Building 5-question exam quiz...');
@@ -110,18 +113,27 @@ export function PracticeModal({
       setQuizCompleted(false);
 
       const timer = window.setTimeout(() => {
-        setQuizStatus('Finalizing exam questions...');
+        if (quizRequestSeqRef.current === reqId) {
+          setQuizStatus('Finalizing exam questions...');
+        }
       }, 1500);
 
       try {
         const payload = await resolveNotePayload(targetNote);
         const result = await generateQuizViaApi(payload);
+        if (quizRequestSeqRef.current !== reqId) return;
+        if (!Array.isArray(result.questions) || result.questions.length === 0) {
+          throw new Error('Quiz generator returned no questions. Please tap Retry Quiz.');
+        }
         setQuestions(result.questions);
       } catch (err) {
+        if (quizRequestSeqRef.current !== reqId) return;
         setQuizError(err instanceof Error ? err.message : 'Unable to generate quiz.');
       } finally {
         window.clearTimeout(timer);
-        setQuizLoading(false);
+        if (quizRequestSeqRef.current === reqId) {
+          setQuizLoading(false);
+        }
       }
     },
     [resolveNotePayload]
@@ -129,6 +141,7 @@ export function PracticeModal({
 
   const loadQuantLab = useCallback(
     async (targetNote: LectureNote, focusFormula?: string, previousPrompt?: string) => {
+      const reqId = ++quantRequestSeqRef.current;
       setQuantLoading(true);
       setQuantError(null);
       setQuantStatus('Extracting formulas & generating fresh numbers...');
@@ -138,7 +151,9 @@ export function PracticeModal({
       setRevealedSteps(0);
 
       const timer = window.setTimeout(() => {
-        setQuantStatus('Verifying calculation steps...');
+        if (quantRequestSeqRef.current === reqId) {
+          setQuantStatus('Verifying calculation steps...');
+        }
       }, 1800);
 
       try {
@@ -148,19 +163,38 @@ export function PracticeModal({
           focusFormula,
           previousPrompt,
         });
-        setQuantData(result);
+        if (quantRequestSeqRef.current !== reqId) return;
+        if (!result?.problem || !result.problem.prompt) {
+          throw new Error('Quant Lab returned an incomplete problem. Please retry.');
+        }
+        setQuantData({
+          ...result,
+          formulas: Array.isArray(result.formulas) ? result.formulas : [],
+          problem: {
+            ...result.problem,
+            givenValues: Array.isArray(result.problem.givenValues) ? result.problem.givenValues : [],
+            steps: Array.isArray(result.problem.steps) ? result.problem.steps : [],
+          },
+        });
       } catch (err) {
+        if (quantRequestSeqRef.current !== reqId) return;
         setQuantError(err instanceof Error ? err.message : 'Unable to load Quant Lab.');
       } finally {
         window.clearTimeout(timer);
-        setQuantLoading(false);
+        if (quantRequestSeqRef.current === reqId) {
+          setQuantLoading(false);
+        }
       }
     },
     [resolveNotePayload]
   );
 
   useEffect(() => {
-    if (!note) return;
+    if (!note) {
+      quizRequestSeqRef.current++;
+      quantRequestSeqRef.current++;
+      return;
+    }
     setMode(initialMode);
     setQuestions([]);
     setQuantData(null);

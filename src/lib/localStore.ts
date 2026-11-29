@@ -220,7 +220,15 @@ export function saveUserNotes(userId: string, notes: LectureNote[]): void {
   try {
     window.localStorage.setItem(notesKey(userId), JSON.stringify(notes));
   } catch {
-    // Ignore storage quota issues
+    try {
+      const compacted = notes.slice(0, 60).map((n) => ({
+        ...n,
+        contentText: (n.contentText || '').slice(0, 4000),
+      }));
+      window.localStorage.setItem(notesKey(userId), JSON.stringify(compacted));
+    } catch {
+      // Ignore unrecoverable browser storage limits
+    }
   }
 }
 
@@ -228,7 +236,18 @@ export function saveUserChats(userId: string, chats: ChatSession[]): void {
   try {
     window.localStorage.setItem(chatsKey(userId), JSON.stringify(chats));
   } catch {
-    // Ignore storage quota issues
+    try {
+      const compacted = chats.slice(0, 25).map((s) => ({
+        ...s,
+        messages: s.messages.slice(-20).map((m) => ({
+          ...m,
+          text: (m.text || '').slice(0, 6000),
+        })),
+      }));
+      window.localStorage.setItem(chatsKey(userId), JSON.stringify(compacted));
+    } catch {
+      // Ignore unrecoverable browser storage limits
+    }
   }
 }
 

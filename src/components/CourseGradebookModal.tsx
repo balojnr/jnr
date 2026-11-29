@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarPlus,
   CheckCircle2,
@@ -77,17 +77,22 @@ export function CourseGradebookModal({
   const [targetGrade, setTargetGrade] = useState(85);
   const [saving, setSaving] = useState(false);
   const [scheduledToast, setScheduledToast] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    setSelectedCourse(initialCourseCode || courses[0]?.code || 'GENERAL');
-    setTitle('');
-    setWeight('25');
-    setScore('');
-    setCompleted(false);
-    setDueDate('');
-    setScheduledToast(null);
-  }, [open, initialCourseCode]);
+    if (open && !wasOpenRef.current) {
+      setSelectedCourse(initialCourseCode || courses[0]?.code || 'GENERAL');
+      setTitle('');
+      setWeight('25');
+      setScore('');
+      setCompleted(false);
+      setDueDate('');
+      setScheduledToast(null);
+      setActionError(null);
+    }
+    wasOpenRef.current = open;
+  }, [open, initialCourseCode, courses]);
 
   useEffect(() => {
     if (!open) return;
@@ -147,11 +152,19 @@ export function CourseGradebookModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const w = Number(weight);
-    if (!title.trim() || !Number.isFinite(w) || w <= 0 || w > 100 || saving) return;
+    if (!title.trim() || !Number.isFinite(w) || w <= 0 || w > 100 || saving) {
+      setActionError('Enter an assessment title and weight between 0.5% and 100%.');
+      return;
+    }
     const parsedScore = score.trim() !== '' ? Number(score) : undefined;
+    if (parsedScore !== undefined && (!Number.isFinite(parsedScore) || parsedScore < 0 || parsedScore > 100)) {
+      setActionError('Score must be between 0% and 100%.');
+      return;
+    }
     const isGraded = completed && parsedScore !== undefined && Number.isFinite(parsedScore);
 
     setSaving(true);
+    setActionError(null);
     try {
       await onAddAssessment({
         courseCode: normalizeCourseCode(selectedCourse),
@@ -169,24 +182,64 @@ export function CourseGradebookModal({
       setScore('');
       setCompleted(false);
       setDueDate('');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to add assessment.');
     } finally {
       setSaving(false);
     }
   };
 
+  const handleScoreUpdate = async (item: CourseAssessment, rawValue: string) => {
+    setActionError(null);
+    try {
+      if (rawValue === '') {
+        await onUpdateAssessment({
+          ...item,
+          scorePercent: undefined,
+          completed: false,
+        });
+      } else {
+        const num = Math.max(0, Math.min(100, Number(rawValue)));
+        if (Number.isFinite(num)) {
+          await onUpdateAssessment({
+            ...item,
+            scorePercent: num,
+            completed: true,
+          });
+        }
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to update grade.');
+    }
+  };
+
+  const handleDelete = async (item: CourseAssessment) => {
+    setActionError(null);
+    try {
+      await onDeleteAssessment(item);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to remove assessment.');
+    }
+  };
+
   const handleSchedulePrep = async (item: CourseAssessment) => {
-    const targetDate = item.dueDate || new Date().toISOString().slice(0, 10);
-    await onAddToPlanner({
-      title: `Prep: ${item.title} (${item.weightPercent}%)`,
-      notes: `Gradebook weight ${item.weightPercent}% (${item.category})`,
-      courseCode: item.courseCode,
-      scheduledDate: targetDate,
-      timeSlot: 'afternoon',
-      durationMinutes: item.category === 'final' || item.category === 'midterm' ? 90 : 45,
-      priority: item.weightPercent >= 20 ? 'high' : 'medium',
-    });
-    setScheduledToast(`Added "${item.title}" prep to Study Planner`);
-    window.setTimeout(() => setScheduledToast(null), 3000);
+    setActionError(null);
+    try {
+      const targetDate = item.dueDate || new Date().toISOString().slice(0, 10);
+      await onAddToPlanner({
+        title: `Prep: ${item.title} (${item.weightPercent}%)`,
+        notes: `Gradebook weight ${item.weightPercent}% (${item.category})`,
+        courseCode: item.courseCode,
+        scheduledDate: targetDate,
+        timeSlot: 'afternoon',
+        durationMinutes: item.category === 'final' || item.category === 'midterm' ? 90 : 45,
+        priority: item.weightPercent >= 20 ? 'high' : 'medium',
+      });
+      setScheduledToast(`Added "${item.title}" prep to Study Planner`);
+      window.setTimeout(() => setScheduledToast(null), 3000);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to schedule prep in planner.');
+    }
   };
 
   return (
@@ -312,6 +365,22 @@ export function CourseGradebookModal({
               </p>
             </div>
           </div>
+
+          {actionError && (
+            <div
+              role="alert"
+              className="px-3.5 py-2.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2"
+            >
+              <span>{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                className="underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {scheduledToast && (
             <div className="px-3.5 py-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-xs font-medium text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
@@ -475,25 +544,7 @@ export function CourseGradebookModal({
                       value={typeof item.scorePercent === 'number' ? item.scorePercent : ''}
                       placeholder="Score %"
                       aria-label={`Score percentage for ${item.title}`}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        if (raw === '') {
-                          void onUpdateAssessment({
-                            ...item,
-                            scorePercent: undefined,
-                            completed: false,
-                          });
-                        } else {
-                          const num = Math.max(0, Math.min(100, Number(raw)));
-                          if (Number.isFinite(num)) {
-                            void onUpdateAssessment({
-                              ...item,
-                              scorePercent: num,
-                              completed: true,
-                            });
-                          }
-                        }
-                      }}
+                      onChange={(e) => void handleScoreUpdate(item, e.target.value)}
                       className="w-20 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                     />
 
@@ -511,7 +562,7 @@ export function CourseGradebookModal({
 
                     <button
                       type="button"
-                      onClick={() => void onDeleteAssessment(item)}
+                      onClick={() => void handleDelete(item)}
                       aria-label={`Delete ${item.title}`}
                       className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
                     >

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Layers,
@@ -60,17 +60,22 @@ export function FlashcardsModal({
   const [newFront, setNewFront] = useState('');
   const [newBack, setNewBack] = useState('');
   const [saving, setSaving] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    setCourseFilter(initialCourseCode ? initialCourseCode.toUpperCase() : 'ALL');
-    setNewCourse(initialNote?.courseCode || initialCourseCode || courses[0]?.code || 'GENERAL');
-    setNewNoteId(initialNote?.id || '');
-    setFlipped(false);
-    setReviewIndex(0);
-    setPracticeAll(false);
-    setTab(flashcards.length === 0 ? 'manage' : 'review');
-  }, [open, initialCourseCode, initialNote?.id]);
+    if (open && !wasOpenRef.current) {
+      setCourseFilter(initialCourseCode ? initialCourseCode.toUpperCase() : 'ALL');
+      setNewCourse(initialNote?.courseCode || initialCourseCode || courses[0]?.code || 'GENERAL');
+      setNewNoteId(initialNote?.id || '');
+      setFlipped(false);
+      setReviewIndex(0);
+      setPracticeAll(false);
+      setActionError(null);
+      setTab(flashcards.length === 0 ? 'manage' : 'review');
+    }
+    wasOpenRef.current = open;
+  }, [open, initialCourseCode, initialNote?.id, courses, flashcards.length]);
 
   const nowMs = Date.now();
 
@@ -91,16 +96,22 @@ export function FlashcardsModal({
     return dueCards;
   }, [practiceAll, scopedCards, dueCards]);
 
-  const activeCard = queue[reviewIndex] || queue[0];
+  const safeIndex = queue.length > 0 ? Math.min(reviewIndex, queue.length - 1) : 0;
+  const activeCard = queue[safeIndex];
 
   const handleRate = async (rating: FlashcardRating) => {
     if (!activeCard) return;
+    setActionError(null);
     setFlipped(false);
-    await onReviewFlashcard(activeCard, rating);
-    if (practiceAll) {
-      setReviewIndex((prev) => (prev + 1 < queue.length ? prev + 1 : 0));
-    } else {
-      setReviewIndex(0);
+    try {
+      await onReviewFlashcard(activeCard, rating);
+      if (practiceAll) {
+        setReviewIndex((prev) => (prev + 1 < queue.length ? prev + 1 : 0));
+      } else {
+        setReviewIndex(0);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save flashcard review.');
     }
   };
 
@@ -141,6 +152,7 @@ export function FlashcardsModal({
     e.preventDefault();
     if (!newFront.trim() || !newBack.trim() || saving) return;
     setSaving(true);
+    setActionError(null);
     try {
       const linkedNote = notes.find((n) => n.id === newNoteId);
       await onCreateFlashcard({
@@ -152,8 +164,19 @@ export function FlashcardsModal({
       });
       setNewFront('');
       setNewBack('');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to create flashcard.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDeleteCard = async (card: Flashcard) => {
+    setActionError(null);
+    try {
+      await onDeleteFlashcard(card);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to delete flashcard.');
     }
   };
 
@@ -238,6 +261,21 @@ export function FlashcardsModal({
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6">
+          {actionError && (
+            <div
+              role="alert"
+              className="mb-4 px-3.5 py-2.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2"
+            >
+              <span>{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                className="underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {tab === 'review' ? (
             !activeCard ? (
               <div className="py-12 text-center space-y-4">
@@ -287,7 +325,7 @@ export function FlashcardsModal({
                     {activeCard.noteTitle ? ` · ${activeCard.noteTitle}` : ''}
                   </span>
                   <span className="font-mono tabular-nums">
-                    {practiceAll ? `Practice ${reviewIndex + 1} / ${queue.length}` : `${dueCards.length} remaining due`}
+                    {practiceAll ? `Practice ${safeIndex + 1} / ${queue.length}` : `${dueCards.length} remaining due`}
                   </span>
                 </div>
 
@@ -510,7 +548,7 @@ export function FlashcardsModal({
                         </div>
                         <button
                           type="button"
-                          onClick={() => void onDeleteFlashcard(card)}
+                          onClick={() => void handleDeleteCard(card)}
                           aria-label="Delete flashcard"
                           className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer shrink-0"
                         >
