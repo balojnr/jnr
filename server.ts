@@ -5,7 +5,7 @@ import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,12 +67,29 @@ function getGenAIClient(): GoogleGenAI {
   });
 }
 
-const MODEL_FALLBACK_CHAIN = [
-  'gemini-3.8-flash',
-  'gemini-3.5-flash-lite',
+const FAST_MODEL_CHAIN = [
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+] as const;
+
+const REASONING_MODEL_CHAIN = [
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
 ] as const;
+
+function buildThinkingConfig(
+  model: string,
+  preferredLevel: 'low' | 'medium'
+): { thinkingLevel: ThinkingLevel } | undefined {
+  if (model === 'gemini-3.1-flash-lite') {
+    return {
+      thinkingLevel: preferredLevel === 'medium' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+    };
+  }
+  return {
+    thinkingLevel: preferredLevel === 'medium' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+  };
+}
 
 const BACKOFF_DELAYS_MS = [1500, 3000] as const;
 
@@ -102,44 +119,42 @@ function sleep(ms: number): Promise<void> {
 
 async function runWithGeminiRetryAndFallback<T>(
   operation: (model: string) => Promise<T>,
-  onRetryStatus?: (status: string) => void
+  onRetryStatus?: (status: string) => void,
+  modelChain: readonly string[] = FAST_MODEL_CHAIN
 ): Promise<T> {
   let retryIndex = 0;
   let lastError: unknown;
 
-  for (let i = 0; i < MODEL_FALLBACK_CHAIN.length; i++) {
-    const model = MODEL_FALLBACK_CHAIN[i];
-    let attemptsOnModel = 0;
+  // Pass 1: try each model once quickly (instant fallback on 404/503/429)
+  for (let i = 0; i < modelChain.length; i++) {
+    const model = modelChain[i];
+    try {
+      return await operation(model);
+    } catch (err) {
+      lastError = err;
+      if (!isModelNotFoundError(err) && !isRetryableQuotaOrDemandError(err)) {
+        throw err;
+      }
+      if (i < modelChain.length - 1 && isRetryableQuotaOrDemandError(err)) {
+        onRetryStatus?.('Connecting to AI tutor...');
+      }
+    }
+  }
 
-    while (attemptsOnModel <= BACKOFF_DELAYS_MS.length) {
+  // Pass 2: exponential backoff retries (1.5s, then 3s) across available models
+  while (retryIndex < BACKOFF_DELAYS_MS.length) {
+    const waitMs = BACKOFF_DELAYS_MS[retryIndex];
+    retryIndex++;
+    onRetryStatus?.('Connecting to AI tutor...');
+    await sleep(waitMs);
+
+    for (const model of modelChain) {
       try {
         return await operation(model);
       } catch (err) {
         lastError = err;
-
-        if (isModelNotFoundError(err)) {
-          // Unsupported model name: advance silently to next model in chain without backoff delay
-          break;
-        }
-
-        if (!isRetryableQuotaOrDemandError(err)) {
+        if (!isModelNotFoundError(err) && !isRetryableQuotaOrDemandError(err)) {
           throw err;
-        }
-
-        // On 503 or 429: notify UI, apply exponential backoff (1.5s then 3s), and fall back if needed
-        if (retryIndex < BACKOFF_DELAYS_MS.length) {
-          const waitMs = BACKOFF_DELAYS_MS[retryIndex];
-          retryIndex++;
-          attemptsOnModel++;
-          onRetryStatus?.('Connecting to AI tutor...');
-          await sleep(waitMs);
-          // After first 503/429 wait on primary model, advance to fallback model
-          if (i < MODEL_FALLBACK_CHAIN.length - 1) {
-            break;
-          }
-        } else {
-          // Already completed 1.5s and 3s retries; advance to next fallback model once
-          break;
         }
       }
     }
@@ -186,6 +201,212 @@ function formatGeminiError(error: unknown): { status: number; message: string } 
     status: 500,
     message: raw || 'Unexpected server error while communicating with Gemini.',
   };
+}
+
+/**
+ * Deterministic recursive-descent arithmetic evaluator (no eval/Function)
+ * used to verify LLM-generated numerical answers in /api/solve-math and /api/quant-lab.
+ */
+function evaluateSafeMathFormula(rawExpr: string): number | null {
+  try {
+    const normalized = rawExpr
+      .replace(/×/g, '*')
+      .replace(/÷/g, '/')
+      .replace(/−/g, '-')
+      .replace(/π/g, 'pi')
+      .replace(/,/g, '')
+      .replace(/√\(/g, 'sqrt(')
+      .replace(/√(\d+(\.\d+)?)/g, 'sqrt($1)')
+      .trim();
+    if (!normalized || normalized.length > 400) return null;
+
+    type Tok =
+      | { type: 'num'; value: number }
+      | { type: 'id'; value: string }
+      | { type: 'op'; value: string }
+      | { type: 'lparen' }
+      | { type: 'rparen' };
+
+    const tokens: Tok[] = [];
+    let i = 0;
+    while (i < normalized.length) {
+      const ch = normalized[i];
+      if (/\s/.test(ch)) {
+        i++;
+        continue;
+      }
+      if (/\d|\./.test(ch)) {
+        let numStr = '';
+        let dots = 0;
+        while (i < normalized.length && /[\d.]/.test(normalized[i])) {
+          if (normalized[i] === '.') dots++;
+          if (dots > 1) return null;
+          numStr += normalized[i++];
+        }
+        const n = Number(numStr);
+        if (!Number.isFinite(n)) return null;
+        tokens.push({ type: 'num', value: n });
+        continue;
+      }
+      if (/[a-zA-Z]/.test(ch)) {
+        let id = '';
+        while (i < normalized.length && /[a-zA-Z]/.test(normalized[i])) {
+          id += normalized[i++].toLowerCase();
+        }
+        tokens.push({ type: 'id', value: id });
+        continue;
+      }
+      if (ch === '(') {
+        tokens.push({ type: 'lparen' });
+        i++;
+        continue;
+      }
+      if (ch === ')') {
+        tokens.push({ type: 'rparen' });
+        i++;
+        continue;
+      }
+      if ('+-*/^%'.includes(ch)) {
+        tokens.push({ type: 'op', value: ch });
+        i++;
+        continue;
+      }
+      return null;
+    }
+
+    const expanded: Tok[] = [];
+    const startsVal = (t: Tok) => t.type === 'num' || t.type === 'id' || t.type === 'lparen';
+    const endsVal = (t: Tok) =>
+      t.type === 'num' ||
+      t.type === 'rparen' ||
+      (t.type === 'id' && (t.value === 'pi' || t.value === 'e')) ||
+      (t.type === 'op' && t.value === '%');
+    for (const curr of tokens) {
+      const prev = expanded[expanded.length - 1];
+      if (prev && endsVal(prev) && startsVal(curr)) {
+        expanded.push({ type: 'op', value: '*' });
+      }
+      expanded.push(curr);
+    }
+
+    let pos = 0;
+    const peek = () => expanded[pos];
+    const consume = () => expanded[pos++];
+
+    const parseExpr = (): number => {
+      let left = parseTerm();
+      while (peek()?.type === 'op' && ((peek() as { type: 'op'; value: string }).value === '+' || (peek() as { type: 'op'; value: string }).value === '-')) {
+        const op = (consume() as { type: 'op'; value: string }).value;
+        const right = parseTerm();
+        left = op === '+' ? left + right : left - right;
+      }
+      return left;
+    };
+
+    const parseTerm = (): number => {
+      let left = parsePow();
+      while (peek()?.type === 'op' && ((peek() as { type: 'op'; value: string }).value === '*' || (peek() as { type: 'op'; value: string }).value === '/')) {
+        const op = (consume() as { type: 'op'; value: string }).value;
+        const right = parsePow();
+        if (op === '*') left *= right;
+        else {
+          if (right === 0) throw new Error('div0');
+          left /= right;
+        }
+      }
+      return left;
+    };
+
+    const parsePow = (): number => {
+      let base = parseUnary();
+      if (peek()?.type === 'op' && (peek() as { type: 'op'; value: string }).value === '^') {
+        consume();
+        base = Math.pow(base, parsePow());
+      }
+      return base;
+    };
+
+    const parseUnary = (): number => {
+      if (peek()?.type === 'op') {
+        const op = (peek() as { type: 'op'; value: string }).value;
+        if (op === '+' || op === '-') {
+          consume();
+          const v = parseUnary();
+          return op === '-' ? -v : v;
+        }
+      }
+      return parsePostfix();
+    };
+
+    const parsePostfix = (): number => {
+      let v = parsePrimary();
+      while (peek()?.type === 'op' && (peek() as { type: 'op'; value: string }).value === '%') {
+        consume();
+        v /= 100;
+      }
+      return v;
+    };
+
+    const parsePrimary = (): number => {
+      const t = peek();
+      if (!t) throw new Error('eof');
+      if (t.type === 'num') {
+        consume();
+        return t.value;
+      }
+      if (t.type === 'id') {
+        consume();
+        if (t.value === 'pi') return Math.PI;
+        if (t.value === 'e') return Math.E;
+        if (peek()?.type !== 'lparen') throw new Error('fn');
+        consume();
+        const arg = parseExpr();
+        if (peek()?.type !== 'rparen') throw new Error('rparen');
+        consume();
+        switch (t.value) {
+          case 'sqrt':
+            return Math.sqrt(arg);
+          case 'abs':
+            return Math.abs(arg);
+          case 'log':
+            return Math.log10(arg);
+          case 'ln':
+            return Math.log(arg);
+          case 'sin':
+            return Math.sin(arg);
+          case 'cos':
+            return Math.cos(arg);
+          case 'tan':
+            return Math.tan(arg);
+          default:
+            throw new Error('unsupported');
+        }
+      }
+      if (t.type === 'lparen') {
+        consume();
+        const v = parseExpr();
+        if (peek()?.type !== 'rparen') throw new Error('rparen');
+        consume();
+        return v;
+      }
+      throw new Error('unexpected');
+    };
+
+    const result = parseExpr();
+    if (pos !== expanded.length || !Number.isFinite(result)) return null;
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+function formatVerifiedNumber(val: number, isCurrency: boolean): string {
+  const decimals = isCurrency ? 2 : Math.abs(val) < 10 ? 4 : 2;
+  const rounded = Number(val.toFixed(decimals));
+  return rounded.toLocaleString('en-US', {
+    minimumFractionDigits: isCurrency ? 2 : 0,
+    maximumFractionDigits: decimals,
+  });
 }
 
 /**
@@ -364,74 +585,126 @@ async function startServer() {
       }
 
       const ai = getGenAIClient();
-      const prompt = [
-        `Inspect the uploaded lecture note "${fileName}" (${mimeType}).`,
-        'Return clean JSON with:',
-        '- title: A concise, descriptive lecture note title (<= 140 chars).',
-        '- topics: 3 to 4 concise topic tags (no # prefix, each <= 32 chars).',
-        '- contentText: Faithful, cleanly formatted readable transcription of the lecture content (headings, bullet lists, formulas preserved, up to 45,000 chars).',
-      ].join('\n');
 
-      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+      let extractedTitle = customTitle;
+      let topics: string[] = [];
+      let extractedBody = resolvedText.slice(0, 60000);
+
       if (resolvedText) {
-        parts.push({
-          text: `${prompt}\n\n--- SOURCE TEXT ---\n${resolvedText.slice(0, 100000)}`,
-        });
-      } else {
-        parts.push({
-          inlineData: {
-            mimeType,
-            data: base64Data,
-          },
-        });
-        parts.push({ text: prompt });
-      }
+        // Fast path: plain-text & DOCX files already have full text extracted locally.
+        // Only ask Gemini for concise title + topic tags so upload completes in ~1s.
+        const metadataPrompt = [
+          `Analyze this university lecture note "${fileName}" and generate metadata.`,
+          'Return clean JSON with:',
+          '- title: A concise, descriptive lecture note title (<= 140 chars).',
+          '- topics: 3 to 4 concise topic tags (no # prefix, each <= 32 chars).',
+          '',
+          '--- LECTURE EXCERPT ---',
+          resolvedText.slice(0, 16000),
+        ].join('\n');
 
-      const extractConfig = {
-        systemInstruction:
-          'Transcribe and index university lecture files accurately without omitting formulas, definitions, or examples.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING },
-            topics: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
+        const response = await runWithGeminiRetryAndFallback((model) =>
+          ai.models.generateContent({
+            model,
+            contents: metadataPrompt,
+            config: {
+              thinkingConfig: buildThinkingConfig(model, 'low'),
+              systemInstruction:
+                'Generate an accurate, concise lecture title and 3-4 topic tags.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  topics: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                },
+                required: ['title', 'topics'],
+              },
             },
-            contentText: { type: Type.STRING },
+          })
+        );
+
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+        extractedTitle =
+          customTitle ||
+          (typeof parsed.title === 'string' && parsed.title.trim()
+            ? parsed.title.trim()
+            : fileName.replace(/\.[^/.]+$/, '')) ||
+          'Lecture Note';
+
+        topics = Array.isArray(parsed.topics)
+          ? parsed.topics
+              .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+              .map((t) => t.trim().replace(/^#/, '').slice(0, 40))
+              .slice(0, 8)
+          : [];
+      } else {
+        const prompt = [
+          `Inspect the uploaded lecture note "${fileName}" (${mimeType}).`,
+          'Return clean JSON with:',
+          '- title: A concise, descriptive lecture note title (<= 140 chars).',
+          '- topics: 3 to 4 concise topic tags (no # prefix, each <= 32 chars).',
+          '- contentText: Faithful, cleanly formatted readable transcription of the lecture content (headings, bullet lists, formulas preserved, up to 35,000 chars).',
+        ].join('\n');
+
+        const parts = [
+          {
+            inlineData: {
+              mimeType,
+              data: base64Data,
+            },
           },
-          required: ['title', 'topics', 'contentText'],
-        },
-      };
+          { text: prompt },
+        ];
 
-      const response = await runWithGeminiRetryAndFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents: { parts },
-          config: extractConfig,
-        })
-      );
+        const response = await runWithGeminiRetryAndFallback((model) =>
+          ai.models.generateContent({
+            model,
+            contents: { parts },
+            config: {
+              thinkingConfig: buildThinkingConfig(model, 'low'),
+              systemInstruction:
+                'Transcribe and index university lecture files accurately without omitting formulas, definitions, or examples.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  topics: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  contentText: { type: Type.STRING },
+                },
+                required: ['title', 'topics', 'contentText'],
+              },
+            },
+          })
+        );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
-      const extractedTitle =
-        customTitle ||
-        (typeof parsed.title === 'string' && parsed.title.trim()
-          ? parsed.title.trim()
-          : fileName.replace(/\.[^/.]+$/, '')) ||
-        'Lecture Note';
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+        extractedTitle =
+          customTitle ||
+          (typeof parsed.title === 'string' && parsed.title.trim()
+            ? parsed.title.trim()
+            : fileName.replace(/\.[^/.]+$/, '')) ||
+          'Lecture Note';
 
-      const topics = Array.isArray(parsed.topics)
-        ? parsed.topics
-            .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-            .map((t) => t.trim().replace(/^#/, '').slice(0, 40))
-            .slice(0, 8)
-        : [];
+        topics = Array.isArray(parsed.topics)
+          ? parsed.topics
+              .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+              .map((t) => t.trim().replace(/^#/, '').slice(0, 40))
+              .slice(0, 8)
+          : [];
 
-      const extractedBody =
-        typeof parsed.contentText === 'string' && parsed.contentText.trim()
-          ? parsed.contentText.trim().slice(0, 60000)
-          : resolvedText.slice(0, 60000);
+        extractedBody =
+          typeof parsed.contentText === 'string' && parsed.contentText.trim()
+            ? parsed.contentText.trim().slice(0, 60000)
+            : '';
+      }
 
       res.json({
         title: extractedTitle.slice(0, 160),
@@ -469,6 +742,7 @@ async function startServer() {
           model,
           contents: { parts },
           config: {
+            thinkingConfig: buildThinkingConfig(model, 'low'),
             systemInstruction:
               'You are a university exam coach creating rigorous, fair, accurate 5-question quizzes directly grounded in the provided lecture note.',
             responseMimeType: 'application/json',
@@ -559,103 +833,406 @@ async function startServer() {
         '1. Extract the formulas, equations, or quantitative rules in the note (if the note is primarily qualitative, set noteHasExplicitFormulas to false and formulate 1-2 realistic applied quantitative formulas relevant to the topic, such as market share/HHI, margin impact, or break-even volume).',
         `2. ${focusNote}`,
         `3. ${variationNote}`,
-        '4. Provide exact numerical givenValues, a numericAnswer (pure number rounded cleanly to 2 decimals if needed, e.g. 12.8 for 12.8%), an expectedAnswer string with unit (e.g. "12.8%"), a subtle formula hint, and a clear 3-to-5 step walkthrough (steps) showing each intermediate calculation and plain-English explanation.',
+        '4. Compute intermediate values accurately (keep 4 decimal places internally before rounding) and provide exact numerical givenValues, a numericAnswer (pure number rounded cleanly to 2 decimals if needed, e.g. 12.8 for 12.8%), an expectedAnswer string with unit (e.g. "12.8%"), a subtle formula hint, and a clear 3-to-5 step walkthrough (steps) showing each intermediate calculation and plain-English explanation.',
       ].join('\n');
 
       const parts = buildSingleNoteParts(body, prompt);
 
-      const response = await runWithGeminiRetryAndFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents: { parts },
-          config: {
-            systemInstruction:
-              'You are an expert quantitative tutor building accurate formula references, fresh numerical practice problems, and mathematically verified step-by-step walkthroughs.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                noteHasExplicitFormulas: { type: Type.BOOLEAN },
-                formulas: {
-                  type: Type.ARRAY,
-                  items: {
+      const response = await runWithGeminiRetryAndFallback(
+        (model) =>
+          ai.models.generateContent({
+            model,
+            contents: { parts },
+            config: {
+              thinkingConfig: buildThinkingConfig(model, 'low'),
+              systemInstruction:
+                'You are an expert quantitative tutor building accurate formula references, fresh numerical practice problems, and mathematically verified step-by-step walkthroughs. Write all math expressions in clean plain Unicode notation (e.g., ×, ÷, −, ², √, parentheses) — NEVER use raw LaTeX dollar signs ($...$) or \\frac commands.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  noteHasExplicitFormulas: { type: Type.BOOLEAN },
+                  formulas: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        name: { type: Type.STRING },
+                        expression: { type: Type.STRING },
+                        whenToUse: { type: Type.STRING },
+                        variables: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              symbol: { type: Type.STRING },
+                              meaning: { type: Type.STRING },
+                            },
+                            required: ['symbol', 'meaning'],
+                          },
+                        },
+                      },
+                      required: ['name', 'expression', 'whenToUse', 'variables'],
+                    },
+                  },
+                  problem: {
                     type: Type.OBJECT,
                     properties: {
-                      name: { type: Type.STRING },
-                      expression: { type: Type.STRING },
-                      whenToUse: { type: Type.STRING },
-                      variables: {
+                      formulaName: { type: Type.STRING },
+                      scenarioTitle: { type: Type.STRING },
+                      prompt: { type: Type.STRING },
+                      givenValues: {
                         type: Type.ARRAY,
                         items: {
                           type: Type.OBJECT,
                           properties: {
-                            symbol: { type: Type.STRING },
-                            meaning: { type: Type.STRING },
+                            label: { type: Type.STRING },
+                            value: { type: Type.STRING },
                           },
-                          required: ['symbol', 'meaning'],
+                          required: ['label', 'value'],
+                        },
+                      },
+                      targetUnit: { type: Type.STRING },
+                      expectedAnswer: { type: Type.STRING },
+                      numericAnswer: { type: Type.NUMBER },
+                      numericExpression: { type: Type.STRING },
+                      hint: { type: Type.STRING },
+                      steps: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            stepNumber: { type: Type.INTEGER },
+                            title: { type: Type.STRING },
+                            calculation: { type: Type.STRING },
+                            result: { type: Type.STRING },
+                            explanation: { type: Type.STRING },
+                          },
+                          required: ['stepNumber', 'title', 'calculation', 'result', 'explanation'],
                         },
                       },
                     },
-                    required: ['name', 'expression', 'whenToUse', 'variables'],
+                    required: [
+                      'formulaName',
+                      'scenarioTitle',
+                      'prompt',
+                      'givenValues',
+                      'targetUnit',
+                      'expectedAnswer',
+                      'numericAnswer',
+                      'numericExpression',
+                      'hint',
+                      'steps',
+                    ],
                   },
                 },
-                problem: {
-                  type: Type.OBJECT,
-                  properties: {
-                    formulaName: { type: Type.STRING },
-                    scenarioTitle: { type: Type.STRING },
-                    prompt: { type: Type.STRING },
-                    givenValues: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          label: { type: Type.STRING },
-                          value: { type: Type.STRING },
-                        },
-                        required: ['label', 'value'],
+              required: ['noteHasExplicitFormulas', 'formulas', 'problem'],
+            },
+          },
+        }),
+        undefined,
+        REASONING_MODEL_CHAIN
+      );
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        problem?: {
+          expectedAnswer?: string;
+          numericAnswer?: number;
+          numericExpression?: string;
+          targetUnit?: string;
+        };
+      } & Record<string, unknown>;
+
+      if (parsed.problem?.numericExpression) {
+        const verified = evaluateSafeMathFormula(parsed.problem.numericExpression);
+        if (verified !== null) {
+          const rounded = Number(verified.toFixed(2));
+          parsed.problem.numericAnswer = rounded;
+          const unit = (parsed.problem.targetUnit || '').trim();
+          if (unit === '$') {
+            parsed.problem.expectedAnswer = `$${formatVerifiedNumber(rounded, true)}`;
+          } else if (unit === '%') {
+            parsed.problem.expectedAnswer = `${rounded}%`;
+          } else if (unit) {
+            parsed.problem.expectedAnswer = `${rounded} ${unit}`;
+          } else {
+            parsed.problem.expectedAnswer = String(rounded);
+          }
+        }
+      }
+
+      res.json(parsed);
+    } catch (error) {
+      const formatted = formatGeminiError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  /**
+   * AI Step-by-Step Math & Equation Solver (supports typed expressions or photo uploads).
+   */
+  app.post('/api/solve-math', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        expressionText?: string;
+        imageBase64?: string;
+        mimeType?: string;
+      };
+      const expressionText = typeof body.expressionText === 'string' ? body.expressionText.trim() : '';
+      const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+      const mimeType = (typeof body.mimeType === 'string' && body.mimeType.trim()) || 'image/png';
+
+      if (!expressionText && !imageBase64) {
+        res.status(400).json({ error: 'Please type a math problem or attach an image of an equation.' });
+        return;
+      }
+
+      const ai = getGenAIClient();
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+      if (imageBase64) {
+        parts.push({
+          inlineData: {
+            mimeType,
+            data: imageBase64,
+          },
+        });
+      }
+
+      const prompt = [
+        'Solve this math, finance, statistics, or science calculation carefully and accurately.',
+        expressionText ? `Problem input: ${expressionText.slice(0, 6000)}` : 'Read the problem from the attached image.',
+        'Compute every intermediate division, power, and discounted term to at least 4 decimal places before summing or rounding the final answer.',
+        'Return clean JSON with:',
+        '- problemSummary: Crisp 1-sentence restatement of what is being solved.',
+        '- conceptUsed: Name of formula, theorem, or rule used.',
+        '- finalAnswer: Clear final answer with units if applicable.',
+        '- verificationExpression: Pure numeric math expression computing the final answer using ONLY numbers, +, -, *, /, ^, parentheses, sqrt(), log(), ln() (no currency symbols or text, e.g. "(4000/1.1^1 + 5000/1.1^2 + 4500/1.1^3) - 10000"), or "" if the answer is purely symbolic (like "2x + 3").',
+        '- answerUnit: Currency prefix like "$" or trailing unit like "%" or "m/s", or "" if unitless.',
+        '- steps: 2 to 6 ordered step-by-step calculations (stepNumber, title, expression, explanation).',
+        '- verifyTip: Quick 1-sentence sanity check so the student can verify the result.',
+      ].join('\n');
+
+      parts.push({ text: prompt });
+
+      const response = await runWithGeminiRetryAndFallback(
+        (model) =>
+          ai.models.generateContent({
+            model,
+            contents: { parts },
+            config: {
+              thinkingConfig: buildThinkingConfig(model, 'medium'),
+              systemInstruction:
+                'You are an accurate, patient mathematics and quantitative tutor. Double-check every arithmetic and algebraic step before outputting. Write expressions in clean plain Unicode notation (e.g., ×, ÷, −, ², √, parentheses) — NEVER use raw LaTeX dollar signs ($...$) or \\frac commands.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  problemSummary: { type: Type.STRING },
+                  conceptUsed: { type: Type.STRING },
+                  finalAnswer: { type: Type.STRING },
+                  verificationExpression: { type: Type.STRING },
+                  answerUnit: { type: Type.STRING },
+                  steps: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        stepNumber: { type: Type.INTEGER },
+                        title: { type: Type.STRING },
+                        expression: { type: Type.STRING },
+                        explanation: { type: Type.STRING },
                       },
-                    },
-                    targetUnit: { type: Type.STRING },
-                    expectedAnswer: { type: Type.STRING },
-                    numericAnswer: { type: Type.NUMBER },
-                    hint: { type: Type.STRING },
-                    steps: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          stepNumber: { type: Type.INTEGER },
-                          title: { type: Type.STRING },
-                          calculation: { type: Type.STRING },
-                          result: { type: Type.STRING },
-                          explanation: { type: Type.STRING },
-                        },
-                        required: ['stepNumber', 'title', 'calculation', 'result', 'explanation'],
-                      },
+                      required: ['stepNumber', 'title', 'expression', 'explanation'],
                     },
                   },
-                  required: [
-                    'formulaName',
-                    'scenarioTitle',
-                    'prompt',
-                    'givenValues',
-                    'targetUnit',
-                    'expectedAnswer',
-                    'numericAnswer',
-                    'hint',
-                    'steps',
-                  ],
+                  verifyTip: { type: Type.STRING },
+                },
+              required: ['problemSummary', 'conceptUsed', 'finalAnswer', 'verificationExpression', 'answerUnit', 'steps', 'verifyTip'],
+            },
+          },
+        }),
+        undefined,
+        REASONING_MODEL_CHAIN
+      );
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        finalAnswer?: string;
+        verificationExpression?: string;
+        answerUnit?: string;
+        steps?: Array<{ stepNumber: number; title: string; expression: string; explanation: string }>;
+      } & Record<string, unknown>;
+
+      if (typeof parsed.verificationExpression === 'string' && parsed.verificationExpression.trim()) {
+        const verified = evaluateSafeMathFormula(parsed.verificationExpression);
+        if (verified !== null) {
+          const unit = typeof parsed.answerUnit === 'string' ? parsed.answerUnit.trim() : '';
+          const isCurrency = unit === '$' || unit === 'USD' || (parsed.finalAnswer || '').includes('$');
+          const formattedNum = formatVerifiedNumber(verified, isCurrency);
+          if (unit === '$') {
+            parsed.finalAnswer = verified < 0 ? `-$${formattedNum.replace(/^-/, '')}` : `$${formattedNum}`;
+          } else if (unit === '%') {
+            parsed.finalAnswer = `${formattedNum}%`;
+          } else if (unit) {
+            parsed.finalAnswer = `${formattedNum} ${unit}`;
+          } else if (isCurrency) {
+            parsed.finalAnswer = verified < 0 ? `-$${formattedNum.replace(/^-/, '')}` : `$${formattedNum}`;
+          } else {
+            parsed.finalAnswer = formattedNum;
+          }
+
+          // Keep the last step's final RHS aligned if it displays a direct equality
+          if (Array.isArray(parsed.steps) && parsed.steps.length > 0) {
+            const last = parsed.steps[parsed.steps.length - 1];
+            if (typeof last.expression === 'string' && last.expression.includes('=')) {
+              const eqParts = last.expression.split('=');
+              if (eqParts.length >= 2) {
+                eqParts[eqParts.length - 1] = ` ${parsed.finalAnswer}`;
+                last.expression = eqParts.join('=');
+              }
+            }
+          }
+        }
+      }
+
+      res.json(parsed);
+    } catch (error) {
+      const formatted = formatGeminiError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  /**
+   * AI Study Schedule Builder: turns unmastered lecture notes & exam dates into a daily To-Do plan.
+   */
+  app.post('/api/study-plan', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        examDate?: string;
+        todayDate?: string;
+        courseCode?: string;
+        hoursPerDay?: number;
+        notes?: Array<{
+          id?: string;
+          title?: string;
+          courseCode?: string;
+          mastered?: boolean;
+          topics?: string[];
+        }>;
+      };
+
+      const todayDate =
+        typeof body.todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.todayDate)
+          ? body.todayDate
+          : new Date().toISOString().slice(0, 10);
+      const examDate =
+        typeof body.examDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.examDate)
+          ? body.examDate
+          : todayDate;
+      const hoursPerDay = Math.max(1, Math.min(8, Number(body.hoursPerDay || 2)));
+      const notesList = Array.isArray(body.notes) ? body.notes.slice(0, 25) : [];
+
+      const ai = getGenAIClient();
+      const noteContext =
+        notesList.length > 0
+          ? notesList
+              .map(
+                (n, idx) =>
+                  `${idx + 1}. id="${n.id || ''}" | course="${n.courseCode || 'GENERAL'}" | title="${n.title || 'Lecture Note'}" | mastered=${Boolean(n.mastered)} | topics=${Array.isArray(n.topics) ? n.topics.join(', ') : ''}`
+              )
+              .join('\n')
+          : `No notes uploaded yet for ${body.courseCode || 'General'}. Create a general effective study & practice plan.`;
+
+      const prompt = [
+        `Build a practical, realistic daily study plan from today (${todayDate}) up to exam/target date (${examDate}).`,
+        `Target study budget: ~${hoursPerDay} hours/day.`,
+        body.courseCode ? `Focus course: ${body.courseCode}.` : 'Cover all listed courses.',
+        'Prioritize unmastered lecture notes (mastered=false) first with reading, Quant Lab calculation practice, and 5-Q Quiz tasks.',
+        'Generate 4 to 8 actionable tasks spread across dates between todayDate and examDate (YYYY-MM-DD format).',
+        'When a task matches one of the listed notes, include its exact noteId, noteTitle, and courseCode.',
+        'Allowed timeSlot values: "morning", "afternoon", "evening", "anytime".',
+        'Allowed priority values: "high", "medium", "low".',
+        'durationMinutes must be an integer between 15 and 120.',
+        '',
+        '--- STUDENT LECTURE NOTES ---',
+        noteContext,
+      ].join('\n');
+
+      const response = await runWithGeminiRetryAndFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            thinkingConfig: buildThinkingConfig(model, 'low'),
+            systemInstruction:
+              'You are an encouraging academic coach building focused, realistic daily study schedules.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                planSummary: { type: Type.STRING },
+                tasks: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      notes: { type: Type.STRING },
+                      courseCode: { type: Type.STRING },
+                      noteId: { type: Type.STRING },
+                      noteTitle: { type: Type.STRING },
+                      scheduledDate: { type: Type.STRING },
+                      timeSlot: { type: Type.STRING },
+                      durationMinutes: { type: Type.INTEGER },
+                      priority: { type: Type.STRING },
+                    },
+                    required: [
+                      'title',
+                      'notes',
+                      'scheduledDate',
+                      'timeSlot',
+                      'durationMinutes',
+                      'priority',
+                    ],
+                  },
                 },
               },
-              required: ['noteHasExplicitFormulas', 'formulas', 'problem'],
+              required: ['planSummary', 'tasks'],
             },
           },
         })
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
-      res.json(parsed);
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        planSummary?: string;
+        tasks?: Array<Record<string, unknown>>;
+      };
+
+      const validSlots = new Set(['morning', 'afternoon', 'evening', 'anytime']);
+      const validPriorities = new Set(['high', 'medium', 'low']);
+
+      const tasks = (Array.isArray(parsed.tasks) ? parsed.tasks : []).slice(0, 10).map((t) => {
+        const rawDate = typeof t.scheduledDate === 'string' ? t.scheduledDate.trim() : todayDate;
+        const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayDate;
+        const rawSlot = typeof t.timeSlot === 'string' ? t.timeSlot.toLowerCase() : 'anytime';
+        const rawPriority = typeof t.priority === 'string' ? t.priority.toLowerCase() : 'medium';
+
+        return {
+          title: String(t.title || 'Study session').slice(0, 140),
+          notes: String(t.notes || '').slice(0, 450),
+          courseCode: typeof t.courseCode === 'string' && t.courseCode.trim() ? t.courseCode.trim().toUpperCase().slice(0, 32) : undefined,
+          noteId: typeof t.noteId === 'string' && t.noteId.trim() ? t.noteId.trim().slice(0, 128) : undefined,
+          noteTitle: typeof t.noteTitle === 'string' && t.noteTitle.trim() ? t.noteTitle.trim().slice(0, 160) : undefined,
+          scheduledDate: safeDate,
+          timeSlot: validSlots.has(rawSlot) ? rawSlot : 'anytime',
+          durationMinutes: Math.max(15, Math.min(180, Math.round(Number(t.durationMinutes || 30)))),
+          priority: validPriorities.has(rawPriority) ? rawPriority : 'medium',
+        };
+      });
+
+      res.json({
+        planSummary: String(parsed.planSummary || 'Focused study schedule ready.'),
+        tasks,
+      });
     } catch (error) {
       const formatted = formatGeminiError(error);
       res.status(formatted.status).json({ error: formatted.message });
@@ -679,13 +1256,15 @@ async function startServer() {
 
       const ai = getGenAIClient();
 
+      const recentMessages = messages.slice(-24);
       const attachmentParts = buildAttachmentParts(attachments);
+      let attachedOnce = false;
 
-      const contents = messages.map((msg, idx) => {
-        const isFirstUser = idx === 0 && msg.role === 'user';
+      const contents = recentMessages.map((msg) => {
         const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
-        if (isFirstUser && attachmentParts.length > 0) {
+        if (!attachedOnce && msg.role === 'user' && attachmentParts.length > 0) {
           parts.push(...attachmentParts);
+          attachedOnce = true;
         }
         parts.push({ text: msg.text });
         return {
@@ -694,17 +1273,10 @@ async function startServer() {
         };
       });
 
-      // Also ensure attachments are always visible on the latest user turn if they were added mid-conversation
-      if (messages.length > 1 && attachmentParts.length > 0) {
-        const lastTurn = contents[contents.length - 1];
-        if (lastTurn.role === 'user') {
-          lastTurn.parts = [...attachmentParts, ...lastTurn.parts];
-        }
-      }
-
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
 
       const instructionParts = [
@@ -712,7 +1284,7 @@ async function startServer() {
         'Help students genuinely understand their lecture notes through natural two-way conversation—never force a rigid output template or restrict them to summaries.',
         'Adapt smoothly to what the student asks: break down tough concepts intuitively ("like I am a beginner"), walk through calculations step-by-step, quiz the student with interactive questions, compare notes, or provide a crisp summary when requested.',
         'When lecture notes or files are attached, ground your answers in them accurately and reference specific sections or formulas from the notes.',
-        'Format responses cleanly using Markdown: bold key terms, clear headings, bullet points, tables, and readable mathematical notation where helpful.',
+        'Format responses cleanly using Markdown: bold key terms, clear headings, bullet points, tables, and clean Unicode math notation (e.g., ×, ÷, −, ², √, parentheses) — never output raw LaTeX dollar signs ($...$) or \\frac commands.',
       ];
 
       if (isExamCram) {
@@ -721,9 +1293,7 @@ async function startServer() {
         );
       }
 
-      const chatConfig = {
-        systemInstruction: instructionParts.join(' '),
-      };
+      const systemInstructionText = instructionParts.join(' ');
 
       let streamedAny = false;
 
@@ -732,7 +1302,10 @@ async function startServer() {
           const stream = await ai.models.generateContentStream({
             model,
             contents,
-            config: chatConfig,
+            config: {
+              thinkingConfig: buildThinkingConfig(model, 'low'),
+              systemInstruction: systemInstructionText,
+            },
           });
 
           for await (const chunk of stream) {

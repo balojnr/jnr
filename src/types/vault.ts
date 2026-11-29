@@ -11,13 +11,20 @@ export const VAULT_LIMITS = {
   FILE_NAME_MAX: 200,
   MIME_TYPE_MAX: 150,
   CONTENT_TEXT_MAX: 60000,
+  PERSONAL_NOTES_MAX: 20000,
   TOPICS_MAX_COUNT: 8,
   TOPIC_MAX_LENGTH: 40,
   CHAT_MESSAGES_MAX: 100,
+  TODO_NOTES_MAX: 500,
+  FLASHCARD_FRONT_MAX: 1000,
+  FLASHCARD_BACK_MAX: 4000,
+  ASSESSMENT_TITLE_MAX: 120,
   MAX_FILE_BYTES: 20 * 1024 * 1024, // 20 MB per file
 } as const;
 
 export type ContentVisibility = 'private' | 'study_group';
+export type TodoTimeSlot = 'morning' | 'afternoon' | 'evening' | 'anytime';
+export type TodoPriority = 'high' | 'medium' | 'low';
 
 export interface CourseFolder {
   id: string;
@@ -42,11 +49,14 @@ export interface LectureNote {
   mimeType: string;
   fileSize: number;
   contentText: string;
+  personalNotes?: string;
   topics: string[];
   mastered?: boolean;
   masteredAtMs?: number;
   lastQuizScore?: number;
   lastQuizTotal?: number;
+  storagePath?: string;
+  fileChunkCount?: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -91,6 +101,60 @@ export interface QuizResultRecord {
   score: number;
   total: number;
   completedAtMs: number;
+}
+
+export interface StudyTodoItem {
+  id: string;
+  ownerId: string;
+  visibility: ContentVisibility;
+  studyGroupId?: string;
+  title: string;
+  notes?: string;
+  courseCode?: string;
+  noteId?: string;
+  noteTitle?: string;
+  scheduledDate: string; // YYYY-MM-DD
+  timeSlot: TodoTimeSlot;
+  startTime?: string;
+  durationMinutes: number;
+  priority: TodoPriority;
+  completed: boolean;
+  completedAtMs?: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface Flashcard {
+  id: string;
+  ownerId: string;
+  courseCode: string;
+  noteId?: string;
+  noteTitle?: string;
+  front: string;
+  back: string;
+  intervalDays: number;
+  repetitions: number;
+  easeFactor: number;
+  nextReviewAtMs: number;
+  lastReviewedAtMs?: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export type AssessmentCategory = 'assignment' | 'quiz' | 'midterm' | 'lab' | 'project' | 'final';
+
+export interface CourseAssessment {
+  id: string;
+  ownerId: string;
+  courseCode: string;
+  title: string;
+  category: AssessmentCategory;
+  weightPercent: number;
+  scorePercent?: number;
+  completed: boolean;
+  dueDate?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
 // Modular types prepared for upcoming invite-only Study Groups & Peer Teaching module
@@ -173,6 +237,45 @@ export interface QuantLabResponse {
   noteHasExplicitFormulas: boolean;
 }
 
+export interface MathSolverStep {
+  stepNumber: number;
+  title: string;
+  expression: string;
+  explanation: string;
+}
+
+export interface MathSolverResponse {
+  problemSummary: string;
+  conceptUsed: string;
+  finalAnswer: string;
+  steps: MathSolverStep[];
+  verifyTip: string;
+}
+
+export interface StudyPlanTaskSuggestion {
+  title: string;
+  notes: string;
+  courseCode?: string;
+  noteId?: string;
+  noteTitle?: string;
+  scheduledDate: string;
+  timeSlot: TodoTimeSlot;
+  durationMinutes: number;
+  priority: TodoPriority;
+}
+
+export interface StudyPlanResponse {
+  planSummary: string;
+  tasks: StudyPlanTaskSuggestion[];
+}
+
+export function getTodayDateKey(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function sanitizeId(raw: string, fallback = 'item'): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, VAULT_LIMITS.ID_MAX);
   return cleaned.length > 0 ? cleaned : fallback;
@@ -230,4 +333,49 @@ export function pickCourseColor(code: string): string {
     hash = (hash * 31 + code.charCodeAt(i)) >>> 0;
   }
   return COURSE_PALETTE[hash % COURSE_PALETTE.length];
+}
+
+export type FlashcardRating = 'again' | 'good' | 'easy';
+
+export function computeNextSm2Schedule(
+  card: Pick<Flashcard, 'intervalDays' | 'repetitions' | 'easeFactor'>,
+  rating: FlashcardRating,
+  nowMs = Date.now()
+): {
+  intervalDays: number;
+  repetitions: number;
+  easeFactor: number;
+  nextReviewAtMs: number;
+  lastReviewedAtMs: number;
+} {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  let intervalDays = Math.max(0, Math.round(card.intervalDays || 0));
+  let repetitions = Math.max(0, Math.round(card.repetitions || 0));
+  let easeFactor = Number(card.easeFactor || 2.5);
+
+  if (rating === 'again') {
+    repetitions = 0;
+    intervalDays = 1;
+    easeFactor = Math.max(1.3, Number((easeFactor - 0.2).toFixed(2)));
+  } else if (rating === 'good') {
+    if (repetitions === 0) intervalDays = 1;
+    else if (repetitions === 1) intervalDays = 3;
+    else intervalDays = Math.min(3650, Math.max(4, Math.round(intervalDays * easeFactor)));
+    repetitions += 1;
+  } else {
+    // easy
+    if (repetitions === 0) intervalDays = 3;
+    else if (repetitions === 1) intervalDays = 6;
+    else intervalDays = Math.min(3650, Math.max(7, Math.round(intervalDays * easeFactor * 1.3)));
+    repetitions += 1;
+    easeFactor = Math.min(5.0, Number((easeFactor + 0.15).toFixed(2)));
+  }
+
+  return {
+    intervalDays,
+    repetitions,
+    easeFactor,
+    nextReviewAtMs: nowMs + intervalDays * DAY_MS,
+    lastReviewedAtMs: nowMs,
+  };
 }

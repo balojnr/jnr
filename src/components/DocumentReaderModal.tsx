@@ -2,36 +2,70 @@ import { useEffect, useState } from 'react';
 import {
   Award,
   Calculator,
+  Check,
+  Cloud,
   Download,
+  Edit3,
+  Layers,
   Loader2,
   MessageSquareText,
+  Save,
+  StickyNote,
   X,
 } from 'lucide-react';
-import { getFileBlob } from '../lib/localStore';
-import { formatBytes, formatDateMs, type LectureNote } from '../types/vault';
+import { resolveNoteBlob } from '../lib/vaultService';
+import {
+  formatBytes,
+  formatDateMs,
+  normalizeCourseCode,
+  VAULT_LIMITS,
+  type LectureNote,
+} from '../types/vault';
 import type { PracticeMode } from './PracticeModal';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface DocumentReaderModalProps {
   storageUserId: string;
+  isCloudConnected: boolean;
   note: LectureNote | null;
   courseColor?: string;
   onClose: () => void;
   onAskAI: (note: LectureNote) => void;
   onOpenPractice: (note: LectureNote, mode: PracticeMode) => void;
+  onUpdateNote?: (
+    note: LectureNote,
+    patch: {
+      courseCode: string;
+      title: string;
+      contentText: string;
+      personalNotes: string;
+      topics: string[];
+    }
+  ) => Promise<void> | void;
+  onOpenFlashcardsForNote?: (note: LectureNote) => void;
 }
 
 export function DocumentReaderModal({
   storageUserId,
+  isCloudConnected,
   note,
   courseColor = '#2563EB',
   onClose,
   onAskAI,
   onOpenPractice,
+  onUpdateNote,
+  onOpenFlashcardsForNote,
 }: DocumentReaderModalProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loadingBlob, setLoadingBlob] = useState(false);
-  const [viewMode, setViewMode] = useState<'readable' | 'original'>('readable');
+  const [viewMode, setViewMode] = useState<'readable' | 'original' | 'margin'>('readable');
+  const [editing, setEditing] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editCourse, setEditCourse] = useState('');
+  const [editContent, setEditContent] = useState('');
+  const [marginDraft, setMarginDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [savedFlag, setSavedFlag] = useState(false);
 
   useEffect(() => {
     if (!note) return;
@@ -44,14 +78,20 @@ export function DocumentReaderModal({
       note.mimeType.startsWith('image/');
 
     setViewMode(isBinaryPreview ? 'original' : 'readable');
+    setEditing(false);
+    setEditTitle(note.title);
+    setEditCourse(note.courseCode);
+    setEditContent(note.contentText || '');
+    setMarginDraft(note.personalNotes || '');
+    setSavedFlag(false);
     setLoadingBlob(true);
     setBlobUrl(null);
 
-    getFileBlob(storageUserId, note.id)
-      .then((record) => {
+    resolveNoteBlob(storageUserId, isCloudConnected, note)
+      .then((blob) => {
         if (revoked) return;
-        if (record) {
-          url = URL.createObjectURL(record.blob);
+        if (blob) {
+          url = URL.createObjectURL(blob);
           setBlobUrl(url);
         } else if (note.contentText) {
           const fallbackBlob = new Blob([note.contentText], { type: 'text/markdown;charset=utf-8' });
@@ -67,7 +107,17 @@ export function DocumentReaderModal({
       revoked = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [note?.id, note?.mimeType, note?.fileName, note?.contentText]);
+  }, [storageUserId, isCloudConnected, note?.id, note?.mimeType, note?.fileName, note?.storagePath, note?.fileChunkCount]);
+
+  useEffect(() => {
+    if (!note) return;
+    setMarginDraft(note.personalNotes || '');
+    if (!editing) {
+      setEditTitle(note.title);
+      setEditCourse(note.courseCode);
+      setEditContent(note.contentText || '');
+    }
+  }, [note?.personalNotes, note?.title, note?.courseCode, note?.contentText, editing]);
 
   useEffect(() => {
     if (!note) return;
@@ -84,6 +134,26 @@ export function DocumentReaderModal({
     note.mimeType === 'application/pdf' || note.fileName.toLowerCase().endsWith('.pdf');
   const isImage = note.mimeType.startsWith('image/');
   const hasBinaryViewer = Boolean((isPdf || isImage) && blobUrl);
+  const fileSyncedToCloud = isCloudConnected && Boolean(note.fileChunkCount || note.storagePath);
+
+  const handleSaveEdits = async () => {
+    if (!onUpdateNote || saving) return;
+    setSaving(true);
+    try {
+      await onUpdateNote(note, {
+        courseCode: normalizeCourseCode(editCourse || note.courseCode),
+        title: (editTitle.trim() || note.title).slice(0, VAULT_LIMITS.TITLE_MAX),
+        contentText: editContent.slice(0, VAULT_LIMITS.CONTENT_TEXT_MAX),
+        personalNotes: marginDraft.slice(0, VAULT_LIMITS.PERSONAL_NOTES_MAX),
+        topics: note.topics,
+      });
+      setEditing(false);
+      setSavedFlag(true);
+      window.setTimeout(() => setSavedFlag(false), 2000);
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <div
@@ -96,7 +166,7 @@ export function DocumentReaderModal({
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 text-xs mb-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs mb-1">
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 shrink-0">
                 <span
                   className="w-2 h-2 rounded-xs"
@@ -108,6 +178,15 @@ export function DocumentReaderModal({
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
                   <Award className="w-3 h-3" />
                   <span>Mastered</span>
+                </span>
+              )}
+              {fileSyncedToCloud && (
+                <span
+                  title="Original file synced to your cloud account for any device"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-blue-500/10 text-blue-700 dark:text-blue-300 shrink-0"
+                >
+                  <Cloud className="w-3 h-3" />
+                  <span>File Synced</span>
                 </span>
               )}
               <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
@@ -132,6 +211,20 @@ export function DocumentReaderModal({
                 <Download className="w-3.5 h-3.5" />
                 <span>Download</span>
               </a>
+            )}
+
+            {onOpenFlashcardsForNote && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenFlashcardsForNote(note);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Layers className="w-3.5 h-3.5 text-amber-500" />
+                <span>Flashcards</span>
+              </button>
             )}
 
             <button
@@ -181,13 +274,16 @@ export function DocumentReaderModal({
           </div>
         </div>
 
-        {/* Sub-toolbar for switching between Original File & Readable Transcript */}
-        {(isPdf || isImage) && (
-          <div className="px-5 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center justify-between shrink-0">
-            <div className="inline-flex p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800">
+        {/* Sub-toolbar */}
+        <div className="px-5 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="inline-flex p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800">
+            {(isPdf || isImage) && (
               <button
                 type="button"
-                onClick={() => setViewMode('original')}
+                onClick={() => {
+                  setViewMode('original');
+                  setEditing(false);
+                }}
                 className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
                   viewMode === 'original'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -196,32 +292,108 @@ export function DocumentReaderModal({
               >
                 Original File
               </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setViewMode('readable')}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                viewMode === 'readable'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              Readable Text
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('margin');
+                setEditing(false);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                viewMode === 'margin'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <StickyNote className="w-3 h-3" />
+              <span>My Margin Notes{note.personalNotes?.trim() ? ' •' : ''}</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {savedFlag && (
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                <Check className="w-3.5 h-3.5" />
+                <span>Saved</span>
+              </span>
+            )}
+            {onUpdateNote && viewMode === 'readable' && !editing && (
               <button
                 type="button"
-                onClick={() => setViewMode('readable')}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                  viewMode === 'readable'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                }`}
+                onClick={() => setEditing(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-900 cursor-pointer"
               >
-                Readable Text
+                <Edit3 className="w-3 h-3" />
+                <span>Edit Note</span>
               </button>
-            </div>
-            {note.topics.length > 0 && (
+            )}
+            {note.topics.length > 0 && viewMode !== 'readable' && (
               <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400">
                 {note.topics.join(' · ')}
               </span>
             )}
           </div>
-        )}
+        </div>
 
         {/* Document Content Body */}
         <div className="flex-1 min-h-0 overflow-y-auto bg-slate-50/50 dark:bg-slate-950/40 p-5 sm:p-8">
-          {loadingBlob ? (
+          {viewMode === 'margin' ? (
+            <div className="max-w-3xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    My Margin Notes &amp; Exam Takeaways
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Write your own reminders or save AI Tutor explanations here — synced across every device.
+                  </p>
+                </div>
+                {onUpdateNote && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSaveEdits()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{saving ? 'Saving...' : 'Save Margin Notes'}</span>
+                  </button>
+                )}
+              </div>
+
+              <textarea
+                rows={10}
+                maxLength={VAULT_LIMITS.PERSONAL_NOTES_MAX}
+                value={marginDraft}
+                onChange={(e) => setMarginDraft(e.target.value)}
+                placeholder="Write key formulas, exam hints, professor remarks, or paste saved tutor summaries..."
+                className="w-full p-3.5 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+              />
+
+              {marginDraft.trim() && (
+                <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+                  <p className="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-2">
+                    Formatted Preview
+                  </p>
+                  <MarkdownRenderer content={marginDraft} />
+                </div>
+              )}
+            </div>
+          ) : loadingBlob && viewMode === 'original' ? (
             <div className="h-full flex items-center justify-center gap-2 text-xs text-slate-500">
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Loading document...</span>
+              <span>Syncing original file from cloud...</span>
             </div>
           ) : viewMode === 'original' && hasBinaryViewer ? (
             isPdf ? (
@@ -240,6 +412,68 @@ export function DocumentReaderModal({
                 />
               </div>
             )
+          ) : editing && onUpdateNote ? (
+            <div className="max-w-3xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+              <div className="grid sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Course Code
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={VAULT_LIMITS.COURSE_CODE_MAX}
+                    value={editCourse}
+                    onChange={(e) => setEditCourse(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Note Title
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={VAULT_LIMITS.TITLE_MAX}
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Note Content
+                </label>
+                <textarea
+                  rows={14}
+                  maxLength={VAULT_LIMITS.CONTENT_TEXT_MAX}
+                  value={editContent}
+                  onChange={(e) => setEditContent(e.target.value)}
+                  className="w-full p-3.5 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setEditing(false)}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSaveEdits()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{saving ? 'Saving...' : 'Save Changes'}</span>
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="max-w-3xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8">
               <MarkdownRenderer

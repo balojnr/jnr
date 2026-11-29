@@ -11,8 +11,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { getFileBlob } from '../lib/localStore';
-import { generateQuantLabViaApi, generateQuizViaApi } from '../lib/vaultService';
+import { generateQuantLabViaApi, generateQuizViaApi, resolveNoteBlob } from '../lib/vaultService';
 import type {
   LectureNote,
   QuantLabResponse,
@@ -23,6 +22,7 @@ export type PracticeMode = 'quiz' | 'quant';
 
 interface PracticeModalProps {
   storageUserId: string;
+  isCloudConnected: boolean;
   note: LectureNote | null;
   initialMode: PracticeMode;
   courseColor?: string;
@@ -53,6 +53,7 @@ function parseNumericInput(raw: string): number | null {
 
 export function PracticeModal({
   storageUserId,
+  isCloudConnected,
   note,
   initialMode,
   courseColor = '#2563EB',
@@ -84,9 +85,9 @@ export function PracticeModal({
   const resolveNotePayload = useCallback(async (targetNote: LectureNote) => {
     let base64Data: string | undefined;
     if (!targetNote.contentText || targetNote.contentText.trim().length < 20) {
-      const stored = await getFileBlob(storageUserId, targetNote.id);
-      if (stored?.blob) {
-        base64Data = await readBlobAsBase64(stored.blob);
+      const blob = await resolveNoteBlob(storageUserId, isCloudConnected, targetNote);
+      if (blob) {
+        base64Data = await readBlobAsBase64(blob);
       }
     }
     return {
@@ -97,7 +98,7 @@ export function PracticeModal({
       contentText: targetNote.contentText,
       base64Data,
     };
-  }, [storageUserId]);
+  }, [storageUserId, isCloudConnected]);
 
   const loadQuiz = useCallback(
     async (targetNote: LectureNote) => {
@@ -109,8 +110,8 @@ export function PracticeModal({
       setQuizCompleted(false);
 
       const timer = window.setTimeout(() => {
-        setQuizStatus('Connecting to AI tutor...');
-      }, 1200);
+        setQuizStatus('Finalizing exam questions...');
+      }, 1500);
 
       try {
         const payload = await resolveNotePayload(targetNote);
@@ -137,8 +138,8 @@ export function PracticeModal({
       setRevealedSteps(0);
 
       const timer = window.setTimeout(() => {
-        setQuantStatus('Connecting to AI tutor...');
-      }, 1200);
+        setQuantStatus('Verifying calculation steps...');
+      }, 1800);
 
       try {
         const payload = await resolveNotePayload(targetNote);
@@ -262,7 +263,7 @@ export function PracticeModal({
                 />
                 <span>{note.courseCode}</span>
               </span>
-              {(note.mastered || quizCompleted) && (
+              {(note.mastered || (quizCompleted && questions.length > 0 && score / questions.length >= 0.6)) && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                   <Award className="w-3 h-3" />
                   <span>Mastered</span>
@@ -342,21 +343,42 @@ export function PracticeModal({
               </div>
             ) : quizCompleted ? (
               <div className="max-w-xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 text-center space-y-5">
-                <div className="mx-auto w-12 h-12 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
-                  <Award className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
-                </div>
-                <div className="space-y-1.5">
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Note Marked as Mastered</span>
-                  </div>
-                  <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-                    Quiz Complete: <span className="font-mono tabular-nums">{score} / {questions.length}</span>
-                  </h3>
-                  <p className="text-sm text-slate-600 dark:text-slate-300">
-                    Your {note.courseCode} course readiness progress bar has been updated automatically.
-                  </p>
-                </div>
+                {questions.length > 0 && score / questions.length >= 0.6 ? (
+                  <>
+                    <div className="mx-auto w-12 h-12 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
+                      <Award className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Note Marked as Mastered</span>
+                      </div>
+                      <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+                        Quiz Complete: <span className="font-mono tabular-nums">{score} / {questions.length}</span>
+                      </h3>
+                      <p className="text-sm text-slate-600 dark:text-slate-300">
+                        Your {note.courseCode} course readiness progress bar has been updated automatically.
+                      </p>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="mx-auto w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
+                      <Award className="w-6 h-6 text-amber-600 dark:text-amber-400" />
+                    </div>
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-semibold text-amber-700 dark:text-amber-300 block">
+                        Score 60%+ (3/5) to unlock Mastered
+                      </span>
+                      <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+                        Quiz Complete: <span className="font-mono tabular-nums">{score} / {questions.length}</span>
+                      </h3>
+                      <p className="text-sm text-slate-600 dark:text-slate-300">
+                        Review the note or try Quant Lab / AI Chat, then retake the quiz to master this topic.
+                      </p>
+                    </div>
+                  </>
+                )}
 
                 <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
                   <button
@@ -472,7 +494,7 @@ export function PracticeModal({
                           <span>
                             {currentIdx < questions.length - 1
                               ? 'Next Question'
-                              : 'Finish Quiz & Mark Mastered'}
+                              : 'Finish Quiz'}
                           </span>
                           <ChevronRight className="w-4 h-4" />
                         </button>

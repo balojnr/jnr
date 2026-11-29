@@ -150,6 +150,11 @@
           "description": "Readable extracted or authored lecture text.",
           "maxLength": 60000
         },
+        "personalNotes": {
+          "type": "string",
+          "description": "Student-authored margin notes, takeaways, and saved explanations.",
+          "maxLength": 20000
+        },
         "topics": {
           "type": "array",
           "description": "Up to 8 searchable topic keywords."
@@ -169,6 +174,15 @@
         "lastQuizTotal": {
           "type": "integer",
           "description": "Total number of questions in the completed quiz."
+        },
+        "storagePath": {
+          "type": "string",
+          "description": "Optional Firebase Storage object path for the original uploaded file.",
+          "maxLength": 500
+        },
+        "fileChunkCount": {
+          "type": "integer",
+          "description": "Optional number of stored binary chunks when persisted directly in Firestore."
         },
         "createdAt": {
           "type": "string",
@@ -194,6 +208,43 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "NoteFileChunk": {
+      "title": "NoteFileChunk",
+      "description": "Bounded base64 slice of an original uploaded lecture file for cross-device access.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning student.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "noteId": {
+          "type": "string",
+          "description": "Parent lecture note ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "integer",
+          "description": "Zero-based chunk sequence index."
+        },
+        "data": {
+          "type": "string",
+          "description": "Bounded base64 slice of the original file.",
+          "minLength": 1,
+          "maxLength": 524288
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        }
+      },
+      "required": ["ownerId", "noteId", "index", "data", "createdAt"]
     },
     "ChatSession": {
       "title": "ChatSession",
@@ -251,6 +302,264 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "StudyTodoItem": {
+      "title": "StudyTodoItem",
+      "description": "Per-user private daily study schedule and to-do task, optionally linked to a course or lecture note.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning student.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["private", "study_group"],
+          "description": "Visibility scope; defaults to private."
+        },
+        "studyGroupId": {
+          "type": "string",
+          "description": "Optional future Study Group identifier.",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "description": "Task title.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional study notes or focus details.",
+          "maxLength": 500
+        },
+        "courseCode": {
+          "type": "string",
+          "description": "Optional linked course code.",
+          "maxLength": 32
+        },
+        "noteId": {
+          "type": "string",
+          "description": "Optional linked lecture note ID.",
+          "maxLength": 128
+        },
+        "noteTitle": {
+          "type": "string",
+          "description": "Optional linked lecture note title.",
+          "maxLength": 160
+        },
+        "scheduledDate": {
+          "type": "string",
+          "description": "YYYY-MM-DD scheduled date.",
+          "minLength": 10,
+          "maxLength": 10
+        },
+        "timeSlot": {
+          "type": "string",
+          "enum": ["morning", "afternoon", "evening", "anytime"],
+          "description": "Day block for structuring the student's day."
+        },
+        "startTime": {
+          "type": "string",
+          "description": "Optional HH:MM start time.",
+          "maxLength": 16
+        },
+        "durationMinutes": {
+          "type": "integer",
+          "description": "Estimated study duration in minutes."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["high", "medium", "low"],
+          "description": "Task priority."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Whether the task is finished."
+        },
+        "completedAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds when completed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "visibility",
+        "title",
+        "scheduledDate",
+        "timeSlot",
+        "durationMinutes",
+        "priority",
+        "completed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Flashcard": {
+      "title": "Flashcard",
+      "description": "Spaced-repetition study flashcard synced per user across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the flashcard owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "courseCode": {
+          "type": "string",
+          "description": "Linked course code.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "noteId": {
+          "type": "string",
+          "description": "Optional linked lecture note ID.",
+          "maxLength": 128
+        },
+        "noteTitle": {
+          "type": "string",
+          "description": "Optional linked lecture note title.",
+          "maxLength": 160
+        },
+        "front": {
+          "type": "string",
+          "description": "Question or prompt side of the flashcard.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "back": {
+          "type": "string",
+          "description": "Answer or explanation side of the flashcard.",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "intervalDays": {
+          "type": "integer",
+          "description": "Current spaced-repetition review interval in days."
+        },
+        "repetitions": {
+          "type": "integer",
+          "description": "Count of successful consecutive reviews."
+        },
+        "easeFactor": {
+          "type": "number",
+          "description": "SM-2 ease multiplier."
+        },
+        "nextReviewAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds when the card is next due."
+        },
+        "lastReviewedAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds of latest review."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "courseCode",
+        "front",
+        "back",
+        "intervalDays",
+        "repetitions",
+        "easeFactor",
+        "nextReviewAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CourseAssessment": {
+      "title": "CourseAssessment",
+      "description": "Weighted gradebook assessment or upcoming graded deadline for a course.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning student.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "courseCode": {
+          "type": "string",
+          "description": "Course code for this assessment.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "title": {
+          "type": "string",
+          "description": "Assessment name such as Midterm 1 or Final Exam.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["assignment", "quiz", "midterm", "lab", "project", "final"],
+          "description": "Assessment category."
+        },
+        "weightPercent": {
+          "type": "number",
+          "description": "Percentage weight toward final course grade (0-100)."
+        },
+        "scorePercent": {
+          "type": "number",
+          "description": "Earned percentage score if graded (0-100)."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Whether this assessment has been graded."
+        },
+        "dueDate": {
+          "type": "string",
+          "description": "Optional YYYY-MM-DD due or exam date.",
+          "minLength": 10,
+          "maxLength": 10
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "courseCode",
+        "title",
+        "category",
+        "weightPercent",
+        "completed",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -266,9 +575,25 @@
       "schema": { "$ref": "#/entities/LectureNote" },
       "description": "Per-user private lecture notes and quiz mastery state."
     },
+    "/users/{userId}/notes/{noteId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/NoteFileChunk" },
+      "description": "Per-user private binary file chunks for original PDFs, Word docs, and photos."
+    },
     "/users/{userId}/chats/{chatId}": {
       "schema": { "$ref": "#/entities/ChatSession" },
       "description": "Per-user private AI study chat sessions."
+    },
+    "/users/{userId}/todos/{todoId}": {
+      "schema": { "$ref": "#/entities/StudyTodoItem" },
+      "description": "Per-user private daily study schedule and to-do items."
+    },
+    "/users/{userId}/flashcards/{cardId}": {
+      "schema": { "$ref": "#/entities/Flashcard" },
+      "description": "Per-user private spaced-repetition flashcards."
+    },
+    "/users/{userId}/assessments/{assessmentId}": {
+      "schema": { "$ref": "#/entities/CourseAssessment" },
+      "description": "Per-user private weighted gradebook assessments per course."
     }
   }
 }

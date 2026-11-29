@@ -3,13 +3,14 @@ import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebas
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import {
   BookOpen,
+  Calculator,
+  CalendarClock,
   CheckCircle2,
   Cloud,
   CloudOff,
   LogOut,
   MessageSquareText,
   Moon,
-  Plus,
   Sun,
   X,
 } from 'lucide-react';
@@ -20,40 +21,69 @@ import {
   loadUserScopedLibrary,
   purgeLegacyGlobalStorage,
   saveFileBlob,
+  saveUserAssessments,
   saveUserChats,
   saveUserCourses,
+  saveUserFlashcards,
   saveUserNotes,
   saveUserQuizResults,
+  saveUserTodos,
 } from './lib/localStore';
 import { decodeCourseShareToken } from './lib/shareCourse';
 import {
+  createCloudAssessment,
   createCloudCourse,
+  createCloudFlashcard,
   createCloudNote,
+  createCloudTodo,
+  deleteCloudAssessment,
   deleteCloudChatSession,
+  deleteCloudFlashcard,
   deleteCloudNote,
+  deleteCloudTodo,
   ensureUserProfile,
   markCloudNoteMastered,
+  resolveNoteBlob,
+  reviewCloudFlashcard,
   saveCloudChatSession,
+  toggleCloudTodo,
+  updateCloudAssessment,
+  updateCloudNote,
+  uploadCloudNoteFile,
 } from './lib/vaultService';
 import {
+  computeNextSm2Schedule,
+  getTodayDateKey,
   normalizeCourseCode,
   pickCourseColor,
   sanitizeId,
   sanitizeTopics,
+  VAULT_LIMITS,
+  type AssessmentCategory,
   type ChatAttachment,
   type ChatMessage,
   type ChatSession,
+  type CourseAssessment,
   type CourseFolder,
+  type Flashcard,
+  type FlashcardRating,
   type LectureNote,
   type QuizResultRecord,
+  type StudyTodoItem,
+  type TodoPriority,
+  type TodoTimeSlot,
 } from './types/vault';
+import { CalculatorDrawer } from './components/CalculatorDrawer';
+import { CourseGradebookModal } from './components/CourseGradebookModal';
 import { DocumentReaderModal } from './components/DocumentReaderModal';
+import { FlashcardsModal } from './components/FlashcardsModal';
 import { LibraryView, type LibraryFilter } from './components/LibraryView';
 import { PracticeModal, type PracticeMode } from './components/PracticeModal';
 import { StudyChatView } from './components/StudyChatView';
+import { StudyPlannerView } from './components/StudyPlannerView';
 import { UploadNoteModal } from './components/UploadNoteModal';
 
-type ActiveTab = 'library' | 'chat';
+type ActiveTab = 'library' | 'chat' | 'planner';
 
 const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log']);
 
@@ -81,6 +111,31 @@ function generateId(prefix: string): string {
   return sanitizeId(`${prefix}_${Date.now()}_${rand}`);
 }
 
+function hydrateSessionMessages(
+  session: ChatSession,
+  noteList: LectureNote[]
+): ChatMessage[] {
+  const labels = session.attachmentNoteIds
+    .map((id) => noteList.find((n) => n.id === id))
+    .filter((n): n is LectureNote => Boolean(n))
+    .map((n) => `${n.courseCode} · ${n.title}`);
+
+  if (labels.length === 0) return session.messages;
+
+  let attachedApplied = false;
+  return session.messages.map((m) => {
+    if (!attachedApplied && m.role === 'user') {
+      attachedApplied = true;
+      return {
+        ...m,
+        attachmentLabels:
+          m.attachmentLabels && m.attachmentLabels.length > 0 ? m.attachmentLabels : labels,
+      };
+    }
+    return m;
+  });
+}
+
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
@@ -98,6 +153,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [profileReadyUid, setProfileReadyUid] = useState<string | null>(null);
   const [syncingAuth, setSyncingAuth] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
 
   const isCloudConnected = Boolean(user && user.emailVerified);
@@ -109,13 +165,29 @@ export default function App() {
   const [localNotes, setLocalNotes] = useState<LectureNote[]>([]);
   const [localChats, setLocalChats] = useState<ChatSession[]>([]);
   const [localQuizResults, setLocalQuizResults] = useState<QuizResultRecord[]>([]);
+  const [localTodos, setLocalTodos] = useState<StudyTodoItem[]>([]);
+  const [localFlashcards, setLocalFlashcards] = useState<Flashcard[]>([]);
+  const [localAssessments, setLocalAssessments] = useState<CourseAssessment[]>([]);
 
   // Strict per-user Firestore state
   const [cloudCourses, setCloudCourses] = useState<CourseFolder[]>([]);
   const [cloudNotes, setCloudNotes] = useState<LectureNote[]>([]);
   const [cloudChats, setCloudChats] = useState<ChatSession[]>([]);
+  const [cloudTodos, setCloudTodos] = useState<StudyTodoItem[]>([]);
+  const [cloudFlashcards, setCloudFlashcards] = useState<Flashcard[]>([]);
+  const [cloudAssessments, setCloudAssessments] = useState<CourseAssessment[]>([]);
 
-  // Modals & Shared Course Import
+  // Modals, Slide-Over Calculator & Shared Course Import
+  const [calculatorOpen, setCalculatorOpen] = useState(false);
+  const [chatDraftPrompt, setChatDraftPrompt] = useState<string | null>(null);
+  const [guestPendingCounts, setGuestPendingCounts] = useState<{
+    notes: number;
+    todos: number;
+    chats: number;
+    flashcards: number;
+    assessments: number;
+  } | null>(null);
+  const [importingGuest, setImportingGuest] = useState(false);
   const [uploadModalState, setUploadModalState] = useState<{
     open: boolean;
     defaultCourseCode?: string;
@@ -125,6 +197,15 @@ export default function App() {
     note: LectureNote;
     mode: PracticeMode;
   } | null>(null);
+  const [flashcardsModalState, setFlashcardsModalState] = useState<{
+    open: boolean;
+    courseCode?: string;
+    note?: LectureNote | null;
+  }>({ open: false });
+  const [gradebookModalState, setGradebookModalState] = useState<{
+    open: boolean;
+    courseCode?: string;
+  }>({ open: false });
   const [sharedImportBanner, setSharedImportBanner] = useState<string | null>(null);
   const [pendingShareToken, setPendingShareToken] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -139,7 +220,26 @@ export default function App() {
 
   const courses = isCloudConnected ? cloudCourses : localCourses;
   const notes = isCloudConnected ? cloudNotes : localNotes;
-  const chatSessions = isCloudConnected ? cloudChats : localChats;
+  const chatSessions = useMemo(() => {
+    if (!isCloudConnected) return localChats;
+    const byId = new Map<string, ChatSession>();
+    for (const c of localChats) byId.set(c.id, c);
+    for (const c of cloudChats) {
+      const existing = byId.get(c.id);
+      if (
+        !existing ||
+        c.messages.length >= existing.messages.length ||
+        c.updatedAtMs >= existing.updatedAtMs
+      ) {
+        byId.set(c.id, c);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  }, [isCloudConnected, cloudChats, localChats]);
+  const todos = isCloudConnected ? cloudTodos : localTodos;
+  const flashcards = isCloudConnected ? cloudFlashcards : localFlashcards;
+  const assessments = isCloudConnected ? cloudAssessments : localAssessments;
+  const autoSyncedLocalChatsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     purgeLegacyGlobalStorage();
@@ -177,24 +277,51 @@ export default function App() {
     saveUserQuizResults(activeUserId, localQuizResults);
   }, [activeUserId, localQuizResults]);
 
+  useEffect(() => {
+    if (loadedForUidRef.current !== activeUserId) return;
+    saveUserTodos(activeUserId, localTodos);
+  }, [activeUserId, localTodos]);
+
+  useEffect(() => {
+    if (loadedForUidRef.current !== activeUserId) return;
+    saveUserFlashcards(activeUserId, localFlashcards);
+  }, [activeUserId, localFlashcards]);
+
+  useEffect(() => {
+    if (loadedForUidRef.current !== activeUserId) return;
+    saveUserAssessments(activeUserId, localAssessments);
+  }, [activeUserId, localAssessments]);
+
   // Immediately wipe all cached React state on sign-out or account switch
   const resetWorkspaceState = useCallback(() => {
     setLocalCourses([]);
     setLocalNotes([]);
     setLocalChats([]);
     setLocalQuizResults([]);
+    setLocalTodos([]);
+    setLocalFlashcards([]);
+    setLocalAssessments([]);
     setCloudCourses([]);
     setCloudNotes([]);
     setCloudChats([]);
+    setCloudTodos([]);
+    setCloudFlashcards([]);
+    setCloudAssessments([]);
     setChatMessages([]);
     setChatAttachments([]);
     setActiveChatId(null);
+    setChatDraftPrompt(null);
     setExamCramMode(false);
     setReaderNote(null);
     setPracticeState(null);
+    setFlashcardsModalState({ open: false });
+    setGradebookModalState({ open: false });
     setLibraryFilter('all');
     setSharedImportBanner(null);
+    setGuestPendingCounts(null);
+    setAuthError(null);
     setUploadModalState({ open: false });
+    autoSyncedLocalChatsRef.current.clear();
   }, []);
 
   useEffect(() => {
@@ -215,8 +342,27 @@ export default function App() {
       setLocalNotes(scoped.notes);
       setLocalChats(scoped.chats);
       setLocalQuizResults(scoped.quizResults);
+      setLocalTodos(scoped.todos);
+      setLocalFlashcards(scoped.flashcards);
+      setLocalAssessments(scoped.assessments);
 
       if (currentUser && currentUser.emailVerified) {
+        const guestScoped = loadUserScopedLibrary('guest');
+        if (
+          guestScoped.notes.length > 0 ||
+          guestScoped.todos.length > 0 ||
+          guestScoped.chats.length > 0 ||
+          guestScoped.flashcards.length > 0 ||
+          guestScoped.assessments.length > 0
+        ) {
+          setGuestPendingCounts({
+            notes: guestScoped.notes.length,
+            todos: guestScoped.todos.length,
+            chats: guestScoped.chats.length,
+            flashcards: guestScoped.flashcards.length,
+            assessments: guestScoped.assessments.length,
+          });
+        }
         void ensureUserProfile(currentUser).then(() => {
           setProfileReadyUid(currentUser.uid);
         });
@@ -240,6 +386,18 @@ export default function App() {
     );
     const chatsQuery = query(
       collection(db, 'users', uid, 'chats'),
+      where('ownerId', '==', uid)
+    );
+    const todosQuery = query(
+      collection(db, 'users', uid, 'todos'),
+      where('ownerId', '==', uid)
+    );
+    const flashcardsQuery = query(
+      collection(db, 'users', uid, 'flashcards'),
+      where('ownerId', '==', uid)
+    );
+    const assessmentsQuery = query(
+      collection(db, 'users', uid, 'assessments'),
       where('ownerId', '==', uid)
     );
 
@@ -282,11 +440,14 @@ export default function App() {
             mimeType: String(data.mimeType || 'text/plain'),
             fileSize: Number(data.fileSize || 0),
             contentText: String(data.contentText || ''),
+            personalNotes: typeof data.personalNotes === 'string' ? data.personalNotes : undefined,
             topics: Array.isArray(data.topics) ? data.topics.map(String) : [],
             mastered: typeof data.mastered === 'boolean' ? data.mastered : undefined,
             masteredAtMs: typeof data.masteredAtMs === 'number' ? data.masteredAtMs : undefined,
             lastQuizScore: typeof data.lastQuizScore === 'number' ? data.lastQuizScore : undefined,
             lastQuizTotal: typeof data.lastQuizTotal === 'number' ? data.lastQuizTotal : undefined,
+            storagePath: typeof data.storagePath === 'string' ? data.storagePath : undefined,
+            fileChunkCount: typeof data.fileChunkCount === 'number' ? data.fileChunkCount : undefined,
             createdAtMs: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
             updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
           };
@@ -331,12 +492,164 @@ export default function App() {
       (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/chats`)
     );
 
+    const unsubTodos = onSnapshot(
+      todosQuery,
+      (snapshot) => {
+        const list: StudyTodoItem[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          const slot = data.timeSlot;
+          const timeSlot: TodoTimeSlot =
+            slot === 'morning' || slot === 'afternoon' || slot === 'evening' || slot === 'anytime'
+              ? slot
+              : 'anytime';
+          const prio = data.priority;
+          const priority: TodoPriority =
+            prio === 'high' || prio === 'medium' || prio === 'low' ? prio : 'medium';
+
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || uid),
+            visibility: data.visibility === 'study_group' ? 'study_group' : 'private',
+            studyGroupId: typeof data.studyGroupId === 'string' ? data.studyGroupId : undefined,
+            title: String(data.title || 'Study task'),
+            notes: typeof data.notes === 'string' ? data.notes : undefined,
+            courseCode: typeof data.courseCode === 'string' ? data.courseCode : undefined,
+            noteId: typeof data.noteId === 'string' ? data.noteId : undefined,
+            noteTitle: typeof data.noteTitle === 'string' ? data.noteTitle : undefined,
+            scheduledDate:
+              typeof data.scheduledDate === 'string' ? data.scheduledDate : getTodayDateKey(),
+            timeSlot,
+            startTime: typeof data.startTime === 'string' ? data.startTime : undefined,
+            durationMinutes: Number(data.durationMinutes || 30),
+            priority,
+            completed: Boolean(data.completed),
+            completedAtMs:
+              typeof data.completedAtMs === 'number' && data.completedAtMs > 0
+                ? data.completedAtMs
+                : undefined,
+            createdAtMs: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
+            updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
+          };
+        });
+        list.sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate) || a.createdAtMs - b.createdAtMs);
+        setCloudTodos(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/todos`)
+    );
+
+    const unsubFlashcards = onSnapshot(
+      flashcardsQuery,
+      (snapshot) => {
+        const list: Flashcard[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || uid),
+            courseCode: String(data.courseCode || 'GENERAL'),
+            noteId: typeof data.noteId === 'string' ? data.noteId : undefined,
+            noteTitle: typeof data.noteTitle === 'string' ? data.noteTitle : undefined,
+            front: String(data.front || ''),
+            back: String(data.back || ''),
+            intervalDays: Number(data.intervalDays || 0),
+            repetitions: Number(data.repetitions || 0),
+            easeFactor: Number(data.easeFactor || 2.5),
+            nextReviewAtMs: Number(data.nextReviewAtMs || Date.now()),
+            lastReviewedAtMs:
+              typeof data.lastReviewedAtMs === 'number' ? data.lastReviewedAtMs : undefined,
+            createdAtMs: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
+            updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
+          };
+        });
+        list.sort((a, b) => a.nextReviewAtMs - b.nextReviewAtMs);
+        setCloudFlashcards(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/flashcards`)
+    );
+
+    const unsubAssessments = onSnapshot(
+      assessmentsQuery,
+      (snapshot) => {
+        const list: CourseAssessment[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          const cat = data.category;
+          const category: AssessmentCategory =
+            cat === 'assignment' ||
+            cat === 'quiz' ||
+            cat === 'midterm' ||
+            cat === 'final' ||
+            cat === 'lab' ||
+            cat === 'project'
+              ? cat
+              : 'assignment';
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || uid),
+            courseCode: String(data.courseCode || 'GENERAL'),
+            title: String(data.title || 'Assessment'),
+            category,
+            weightPercent: Number(data.weightPercent || 10),
+            scorePercent:
+              typeof data.scorePercent === 'number' ? data.scorePercent : undefined,
+            completed: Boolean(data.completed),
+            dueDate: typeof data.dueDate === 'string' ? data.dueDate : undefined,
+            createdAtMs: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
+            updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
+          };
+        });
+        list.sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'));
+        setCloudAssessments(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/assessments`)
+    );
+
     return () => {
       unsubCourses();
       unsubNotes();
       unsubChats();
+      unsubTodos();
+      unsubFlashcards();
+      unsubAssessments();
     };
   }, [authReady, user]);
+
+  // Auto-sync any local chats saved under this signed-in account that aren't in Firestore yet
+  useEffect(() => {
+    if (!isCloudConnected || !user || profileReadyUid !== user.uid) return;
+    const cloudById = new Map(cloudChats.map((c) => [c.id, c]));
+    for (const localChat of localChats) {
+      if (localChat.messages.length === 0) continue;
+      if (autoSyncedLocalChatsRef.current.has(localChat.id)) continue;
+      const remote = cloudById.get(localChat.id);
+      if (!remote || remote.messages.length < localChat.messages.length) {
+        autoSyncedLocalChatsRef.current.add(localChat.id);
+        void saveCloudChatSession(user.uid, localChat).catch((err) => {
+          console.warn('Auto-sync chat warning:', err);
+        });
+      }
+    }
+  }, [isCloudConnected, user, profileReadyUid, localChats, cloudChats]);
+
+  // Live-sync active Study Chat conversation when updated from another device
+  useEffect(() => {
+    if (!isCloudConnected || !activeChatId) return;
+    const isStreamingLocally = chatMessages.some(
+      (m) => m.role === 'assistant' && m.text === ''
+    );
+    if (isStreamingLocally) return;
+
+    const remote = cloudChats.find((s) => s.id === activeChatId);
+    if (!remote || remote.messages.length === 0) return;
+
+    const localLast = chatMessages[chatMessages.length - 1];
+    const remoteLast = remote.messages[remote.messages.length - 1];
+    if (
+      remote.messages.length !== chatMessages.length ||
+      remoteLast?.text !== localLast?.text
+    ) {
+      setChatMessages(hydrateSessionMessages(remote, notes));
+      setExamCramMode(remote.examCramMode);
+    }
+  }, [isCloudConnected, activeChatId, cloudChats, chatMessages, notes]);
 
   // Explicit Course Rep 1-Link Share import scoped strictly to the active user
   useEffect(() => {
@@ -505,8 +818,85 @@ export default function App() {
 
     if (isCloudConnected && user) {
       await createCloudNote(newNote, user.uid);
+      const syncResult = await uploadCloudNoteFile(user.uid, newNote, payload.file);
+      if (syncResult === 'failed') {
+        setSharedImportBanner(
+          'Saved note text to your cloud account, but the original file exceeded cloud sync limits.'
+        );
+      }
     } else {
       setLocalNotes((prev) => [newNote, ...prev]);
+    }
+  };
+
+  const handleUpdateNote = async (
+    note: LectureNote,
+    patch: {
+      courseCode: string;
+      title: string;
+      contentText: string;
+      personalNotes: string;
+      topics: string[];
+    }
+  ) => {
+    const cleanCode = normalizeCourseCode(patch.courseCode);
+    const now = Date.now();
+
+    const existingCourse = courses.find(
+      (c) => c.code.toUpperCase() === cleanCode.toUpperCase()
+    );
+    if (!existingCourse) {
+      const courseId = generateId('course');
+      const color = pickCourseColor(cleanCode);
+      const newCourse: CourseFolder = {
+        id: courseId,
+        ownerId: activeUserId,
+        visibility: 'private',
+        code: cleanCode,
+        name: cleanCode,
+        color,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      if (isCloudConnected && user) {
+        await createCloudCourse(user.uid, courseId, cleanCode, cleanCode, color);
+      } else {
+        setLocalCourses((prev) =>
+          [...prev, newCourse].sort((a, b) => a.code.localeCompare(b.code))
+        );
+      }
+    }
+
+    const updatedNote: LectureNote = {
+      ...note,
+      courseCode: cleanCode,
+      title: patch.title.trim() || note.title,
+      contentText: patch.contentText,
+      personalNotes: patch.personalNotes,
+      topics: sanitizeTopics(patch.topics),
+      updatedAtMs: now,
+    };
+
+    setLocalNotes((prev) => prev.map((n) => (n.id === note.id ? updatedNote : n)));
+    setReaderNote((prev) => (prev && prev.id === note.id ? updatedNote : prev));
+    setChatAttachments((prev) =>
+      prev.map((att) =>
+        att.id === note.id
+          ? {
+              ...att,
+              courseCode: updatedNote.courseCode,
+              title: updatedNote.title,
+              contentText: updatedNote.contentText,
+            }
+          : att
+      )
+    );
+
+    if (isCloudConnected && user) {
+      await updateCloudNote(user.uid, note.id, {
+        ...patch,
+        courseCode: cleanCode,
+      });
     }
   };
 
@@ -514,7 +904,7 @@ export default function App() {
     await deleteFileBlob(activeUserId, note.id);
     setChatAttachments((prev) => prev.filter((a) => a.id !== note.id));
     if (isCloudConnected && user) {
-      await deleteCloudNote(user.uid, note.id);
+      await deleteCloudNote(user.uid, note);
     } else {
       setLocalNotes((prev) => prev.filter((n) => n.id !== note.id));
     }
@@ -523,6 +913,7 @@ export default function App() {
   const handleMasterNote = useCallback(
     (note: LectureNote, score: number, total: number) => {
       const now = Date.now();
+      const passed = total > 0 && score / total >= 0.6;
       const quizRecord: QuizResultRecord = {
         id: generateId('quiz'),
         ownerId: activeUserId,
@@ -539,8 +930,8 @@ export default function App() {
           n.id === note.id
             ? {
                 ...n,
-                mastered: true,
-                masteredAtMs: now,
+                mastered: n.mastered || passed,
+                masteredAtMs: passed ? now : n.masteredAtMs,
                 lastQuizScore: score,
                 lastQuizTotal: total,
                 updatedAtMs: now,
@@ -552,8 +943,8 @@ export default function App() {
         prev && prev.id === note.id
           ? {
               ...prev,
-              mastered: true,
-              masteredAtMs: now,
+              mastered: prev.mastered || passed,
+              masteredAtMs: passed ? now : prev.masteredAtMs,
               lastQuizScore: score,
               lastQuizTotal: total,
             }
@@ -565,15 +956,15 @@ export default function App() {
               ...prev,
               note: {
                 ...prev.note,
-                mastered: true,
-                masteredAtMs: now,
+                mastered: prev.note.mastered || passed,
+                masteredAtMs: passed ? now : prev.note.masteredAtMs,
                 lastQuizScore: score,
                 lastQuizTotal: total,
               },
             }
           : prev
       );
-      if (isCloudConnected && user) {
+      if (passed && isCloudConnected && user) {
         void markCloudNoteMastered(user.uid, note.id, score, total);
       }
     },
@@ -612,11 +1003,18 @@ export default function App() {
 
       if (isCloudConnected && user) {
         void (async () => {
-          if (profileReadyUid !== user.uid) {
-            await ensureUserProfile(user);
-            setProfileReadyUid(user.uid);
+          try {
+            if (profileReadyUid !== user.uid) {
+              await ensureUserProfile(user);
+              setProfileReadyUid(user.uid);
+            }
+            await saveCloudChatSession(user.uid, session);
+          } catch (err) {
+            console.warn('Cloud chat save error:', err);
+            setAuthError(
+              'Your chat was saved on this device, but cloud sync could not complete. Check your connection and try another message.'
+            );
           }
-          await saveCloudChatSession(user.uid, session);
         })();
       }
     },
@@ -635,7 +1033,7 @@ export default function App() {
   const handleSelectChatSession = useCallback(
     (session: ChatSession) => {
       setActiveChatId(session.id);
-      setChatMessages(session.messages);
+      setChatMessages(hydrateSessionMessages(session, notes));
       setExamCramMode(session.examCramMode);
       const matchedAttachments: ChatAttachment[] = [];
       for (const noteId of session.attachmentNoteIds) {
@@ -681,9 +1079,9 @@ export default function App() {
     async (note: LectureNote) => {
       let base64Data: string | undefined;
       if (!note.contentText || note.contentText.trim().length < 20) {
-        const stored = await getFileBlob(activeUserId, note.id);
-        if (stored?.blob) {
-          base64Data = await readBlobAsBase64(stored.blob);
+        const blob = await resolveNoteBlob(activeUserId, isCloudConnected, note);
+        if (blob) {
+          base64Data = await readBlobAsBase64(blob);
         }
       }
 
@@ -705,7 +1103,7 @@ export default function App() {
         ];
       });
     },
-    [activeUserId]
+    [activeUserId, isCloudConnected]
   );
 
   const handleAttachCourseFolder = useCallback(
@@ -767,10 +1165,489 @@ export default function App() {
     }
   }, []);
 
+  const handleAddTodo = useCallback(
+    async (payload: {
+      title: string;
+      notes?: string;
+      courseCode?: string;
+      noteId?: string;
+      noteTitle?: string;
+      scheduledDate: string;
+      timeSlot: TodoTimeSlot;
+      startTime?: string;
+      durationMinutes: number;
+      priority: TodoPriority;
+    }) => {
+      const now = Date.now();
+      const newTodo: StudyTodoItem = {
+        id: generateId('todo'),
+        ownerId: activeUserId,
+        visibility: 'private',
+        title: payload.title.trim() || 'Study task',
+        notes: payload.notes?.trim() || undefined,
+        courseCode: payload.courseCode ? normalizeCourseCode(payload.courseCode) : undefined,
+        noteId: payload.noteId || undefined,
+        noteTitle: payload.noteTitle || undefined,
+        scheduledDate: payload.scheduledDate || getTodayDateKey(),
+        timeSlot: payload.timeSlot || 'anytime',
+        startTime: payload.startTime?.trim() || undefined,
+        durationMinutes: Math.max(5, Math.min(480, Math.round(payload.durationMinutes || 30))),
+        priority: payload.priority || 'medium',
+        completed: false,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+
+      if (isCloudConnected && user) {
+        if (profileReadyUid !== user.uid) {
+          await ensureUserProfile(user);
+          setProfileReadyUid(user.uid);
+        }
+        await createCloudTodo(user.uid, newTodo);
+      } else {
+        setLocalTodos((prev) => [...prev, newTodo]);
+      }
+    },
+    [activeUserId, isCloudConnected, profileReadyUid, user]
+  );
+
+  const handleAddMultipleTodos = useCallback(
+    async (
+      items: Array<{
+        title: string;
+        notes?: string;
+        courseCode?: string;
+        noteId?: string;
+        noteTitle?: string;
+        scheduledDate: string;
+        timeSlot: TodoTimeSlot;
+        durationMinutes: number;
+        priority: TodoPriority;
+      }>
+    ) => {
+      if (items.length === 0) return;
+      const now = Date.now();
+
+      if (isCloudConnected && user) {
+        if (profileReadyUid !== user.uid) {
+          await ensureUserProfile(user);
+          setProfileReadyUid(user.uid);
+        }
+        await Promise.all(
+          items.map((payload, idx) =>
+            createCloudTodo(user.uid, {
+              id: generateId(`plan_${idx}`),
+              ownerId: user.uid,
+              visibility: 'private',
+              title: payload.title.trim() || 'Study task',
+              notes: payload.notes?.trim() || undefined,
+              courseCode: payload.courseCode ? normalizeCourseCode(payload.courseCode) : undefined,
+              noteId: payload.noteId || undefined,
+              noteTitle: payload.noteTitle || undefined,
+              scheduledDate: payload.scheduledDate || getTodayDateKey(),
+              timeSlot: payload.timeSlot || 'anytime',
+              durationMinutes: Math.max(5, Math.min(480, Math.round(payload.durationMinutes || 30))),
+              priority: payload.priority || 'medium',
+              completed: false,
+              createdAtMs: now + idx,
+              updatedAtMs: now + idx,
+            })
+          )
+        );
+      } else {
+        const created: StudyTodoItem[] = items.map((payload, idx) => ({
+          id: generateId(`plan_${idx}`),
+          ownerId: activeUserId,
+          visibility: 'private',
+          title: payload.title.trim() || 'Study task',
+          notes: payload.notes?.trim() || undefined,
+          courseCode: payload.courseCode ? normalizeCourseCode(payload.courseCode) : undefined,
+          noteId: payload.noteId || undefined,
+          noteTitle: payload.noteTitle || undefined,
+          scheduledDate: payload.scheduledDate || getTodayDateKey(),
+          timeSlot: payload.timeSlot || 'anytime',
+          durationMinutes: Math.max(5, Math.min(480, Math.round(payload.durationMinutes || 30))),
+          priority: payload.priority || 'medium',
+          completed: false,
+          createdAtMs: now + idx,
+          updatedAtMs: now + idx,
+        }));
+        setLocalTodos((prev) => [...prev, ...created]);
+      }
+    },
+    [activeUserId, isCloudConnected, profileReadyUid, user]
+  );
+
+  const handleToggleTodo = useCallback(
+    (todo: StudyTodoItem) => {
+      const nextCompleted = !todo.completed;
+      const now = Date.now();
+      if (isCloudConnected && user) {
+        void toggleCloudTodo(user.uid, todo.id, nextCompleted);
+      } else {
+        setLocalTodos((prev) =>
+          prev.map((t) =>
+            t.id === todo.id
+              ? {
+                  ...t,
+                  completed: nextCompleted,
+                  completedAtMs: nextCompleted ? now : undefined,
+                  updatedAtMs: now,
+                }
+              : t
+          )
+        );
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleDeleteTodo = useCallback(
+    (todo: StudyTodoItem) => {
+      if (isCloudConnected && user) {
+        void deleteCloudTodo(user.uid, todo.id);
+      } else {
+        setLocalTodos((prev) => prev.filter((t) => t.id !== todo.id));
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleCreateFlashcard = useCallback(
+    async (payload: {
+      courseCode: string;
+      noteId?: string;
+      noteTitle?: string;
+      front: string;
+      back: string;
+    }) => {
+      const now = Date.now();
+      const card: Flashcard = {
+        id: generateId('card'),
+        ownerId: activeUserId,
+        courseCode: normalizeCourseCode(payload.courseCode),
+        noteId: payload.noteId || undefined,
+        noteTitle: payload.noteTitle || undefined,
+        front: payload.front.trim().slice(0, VAULT_LIMITS.FLASHCARD_FRONT_MAX) || 'Question',
+        back: payload.back.trim().slice(0, VAULT_LIMITS.FLASHCARD_BACK_MAX) || 'Answer',
+        intervalDays: 0,
+        repetitions: 0,
+        easeFactor: 2.5,
+        nextReviewAtMs: now,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      if (isCloudConnected && user) {
+        if (profileReadyUid !== user.uid) {
+          await ensureUserProfile(user);
+          setProfileReadyUid(user.uid);
+        }
+        await createCloudFlashcard(user.uid, card);
+      } else {
+        setLocalFlashcards((prev) => [card, ...prev]);
+      }
+    },
+    [activeUserId, isCloudConnected, profileReadyUid, user]
+  );
+
+  const handleReviewFlashcard = useCallback(
+    async (card: Flashcard, rating: FlashcardRating) => {
+      const next = computeNextSm2Schedule(card, rating);
+      if (isCloudConnected && user) {
+        await reviewCloudFlashcard(user.uid, card.id, next);
+      } else {
+        setLocalFlashcards((prev) =>
+          prev.map((c) =>
+            c.id === card.id
+              ? {
+                  ...c,
+                  ...next,
+                  updatedAtMs: Date.now(),
+                }
+              : c
+          )
+        );
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleDeleteFlashcard = useCallback(
+    async (card: Flashcard) => {
+      if (isCloudConnected && user) {
+        await deleteCloudFlashcard(user.uid, card.id);
+      } else {
+        setLocalFlashcards((prev) => prev.filter((c) => c.id !== card.id));
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleAddAssessment = useCallback(
+    async (payload: {
+      courseCode: string;
+      title: string;
+      category: AssessmentCategory;
+      weightPercent: number;
+      scorePercent?: number;
+      completed: boolean;
+      dueDate?: string;
+    }) => {
+      const now = Date.now();
+      const item: CourseAssessment = {
+        id: generateId('assess'),
+        ownerId: activeUserId,
+        courseCode: normalizeCourseCode(payload.courseCode),
+        title: payload.title.trim().slice(0, VAULT_LIMITS.ASSESSMENT_TITLE_MAX) || 'Assessment',
+        category: payload.category,
+        weightPercent: Math.max(0.5, Math.min(100, Number(payload.weightPercent || 10))),
+        scorePercent:
+          typeof payload.scorePercent === 'number' && Number.isFinite(payload.scorePercent)
+            ? Math.max(0, Math.min(100, payload.scorePercent))
+            : undefined,
+        completed: Boolean(payload.completed),
+        dueDate: payload.dueDate || undefined,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      if (isCloudConnected && user) {
+        if (profileReadyUid !== user.uid) {
+          await ensureUserProfile(user);
+          setProfileReadyUid(user.uid);
+        }
+        await createCloudAssessment(user.uid, item);
+      } else {
+        setLocalAssessments((prev) => [...prev, item]);
+      }
+    },
+    [activeUserId, isCloudConnected, profileReadyUid, user]
+  );
+
+  const handleUpdateAssessment = useCallback(
+    async (assessment: CourseAssessment) => {
+      const updated: CourseAssessment = {
+        ...assessment,
+        updatedAtMs: Date.now(),
+      };
+      if (isCloudConnected && user) {
+        await updateCloudAssessment(user.uid, updated);
+      } else {
+        setLocalAssessments((prev) =>
+          prev.map((a) => (a.id === updated.id ? updated : a))
+        );
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleDeleteAssessment = useCallback(
+    async (assessment: CourseAssessment) => {
+      if (isCloudConnected && user) {
+        await deleteCloudAssessment(user.uid, assessment.id);
+      } else {
+        setLocalAssessments((prev) => prev.filter((a) => a.id !== assessment.id));
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleSaveAiResponseAsNote = useCallback(
+    async (assistantText: string, attachments: ChatAttachment[]) => {
+      const firstCourse = attachments.find(
+        (a) => a.courseCode && a.courseCode !== 'Uploaded'
+      )?.courseCode;
+      const courseCode = normalizeCourseCode(firstCourse || 'STUDY');
+      const firstHeadingLine =
+        assistantText
+          .split('\n')
+          .map((l) => l.replace(/^#+\s*/, '').replace(/\*\*/g, '').trim())
+          .find((l) => l.length > 3) || 'Saved AI Study Note';
+      const title = firstHeadingLine.slice(0, 72);
+      const safeFileBase =
+        title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 48) || 'study-note';
+      const file = new File([assistantText], `${safeFileBase}.md`, {
+        type: 'text/markdown;charset=utf-8',
+      });
+
+      await handlePublishNote({
+        file,
+        courseCode,
+        title,
+        topics: ['Study Note'],
+        contentText: assistantText,
+      });
+    },
+    [handlePublishNote]
+  );
+
+  const handleCreateFlashcardFromResponse = useCallback(
+    async (questionText: string, answerText: string, attachments: ChatAttachment[]) => {
+      const firstLib = attachments.find((a) => a.source === 'library');
+      const courseCode = normalizeCourseCode(
+        firstLib?.courseCode ||
+          attachments.find((a) => a.courseCode && a.courseCode !== 'Uploaded')?.courseCode ||
+          'STUDY'
+      );
+      const cleanFront = (questionText || 'Key concept from Study Chat')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, VAULT_LIMITS.FLASHCARD_FRONT_MAX);
+      const cleanBack = answerText
+        .replace(/^#+\s*/gm, '')
+        .trim()
+        .slice(0, VAULT_LIMITS.FLASHCARD_BACK_MAX);
+
+      await handleCreateFlashcard({
+        courseCode,
+        noteId: firstLib?.id,
+        noteTitle: firstLib?.title,
+        front: cleanFront,
+        back: cleanBack,
+      });
+    },
+    [handleCreateFlashcard]
+  );
+
+  const handleAskTutorFromCalculator = useCallback((questionText: string) => {
+    setChatDraftPrompt(questionText);
+    setCalculatorOpen(false);
+    setActiveTab('chat');
+  }, []);
+
+  const handleImportGuestToCloud = useCallback(async () => {
+    if (!isCloudConnected || !user || importingGuest) return;
+    setImportingGuest(true);
+    try {
+      if (profileReadyUid !== user.uid) {
+        await ensureUserProfile(user);
+        setProfileReadyUid(user.uid);
+      }
+      const guestScoped = loadUserScopedLibrary('guest');
+      const noteIdMap = new Map<string, string>();
+
+      for (const course of guestScoped.courses) {
+        const cleanCode = normalizeCourseCode(course.code);
+        if (!courses.some((c) => c.code.toUpperCase() === cleanCode.toUpperCase())) {
+          await createCloudCourse(
+            user.uid,
+            generateId('course'),
+            cleanCode,
+            course.name || cleanCode,
+            course.color || pickCourseColor(cleanCode)
+          );
+        }
+      }
+      for (const note of guestScoped.notes) {
+        const migratedId = generateId('note');
+        noteIdMap.set(note.id, migratedId);
+        const migratedNote: LectureNote = {
+          ...note,
+          id: migratedId,
+          ownerId: user.uid,
+          visibility: 'private',
+        };
+        const stored = await getFileBlob('guest', note.id);
+        if (stored?.blob) {
+          await saveFileBlob(user.uid, migratedId, stored.blob, note.contentText);
+        }
+        await createCloudNote(migratedNote, user.uid);
+        if (stored?.blob) {
+          await uploadCloudNoteFile(user.uid, migratedNote, stored.blob);
+        }
+        await deleteFileBlob('guest', note.id);
+      }
+      for (const chat of guestScoped.chats) {
+        await saveCloudChatSession(user.uid, {
+          ...chat,
+          id: generateId('chat'),
+          ownerId: user.uid,
+          visibility: 'private',
+          attachmentNoteIds: chat.attachmentNoteIds.map((id) => noteIdMap.get(id) || id),
+        });
+      }
+      for (const card of guestScoped.flashcards) {
+        await createCloudFlashcard(user.uid, {
+          ...card,
+          id: generateId('card'),
+          ownerId: user.uid,
+          noteId: card.noteId ? noteIdMap.get(card.noteId) || card.noteId : undefined,
+        });
+      }
+      for (const assessment of guestScoped.assessments) {
+        await createCloudAssessment(user.uid, {
+          ...assessment,
+          id: generateId('assess'),
+          ownerId: user.uid,
+        });
+      }
+      for (const todo of guestScoped.todos) {
+        await createCloudTodo(user.uid, {
+          ...todo,
+          id: generateId('todo'),
+          ownerId: user.uid,
+          visibility: 'private',
+          noteId: todo.noteId ? noteIdMap.get(todo.noteId) || todo.noteId : undefined,
+        });
+      }
+      saveUserCourses('guest', []);
+      saveUserNotes('guest', []);
+      saveUserChats('guest', []);
+      saveUserFlashcards('guest', []);
+      saveUserAssessments('guest', []);
+      saveUserTodos('guest', []);
+      setGuestPendingCounts(null);
+      setSharedImportBanner(
+        'Moved your guest notes, AI chats, flashcards, grades, and tasks into your Google account.'
+      );
+    } finally {
+      setImportingGuest(false);
+    }
+  }, [courses, importingGuest, isCloudConnected, profileReadyUid, user]);
+
+  const handleDiscardGuestItems = useCallback(async () => {
+    const guestScoped = loadUserScopedLibrary('guest');
+    for (const note of guestScoped.notes) {
+      await deleteFileBlob('guest', note.id);
+    }
+    saveUserCourses('guest', []);
+    saveUserNotes('guest', []);
+    saveUserChats('guest', []);
+    saveUserFlashcards('guest', []);
+    saveUserAssessments('guest', []);
+    saveUserTodos('guest', []);
+    setGuestPendingCounts(null);
+  }, []);
+
   const handleConnectCloud = async () => {
+    if (syncingAuth) return;
     setSyncingAuth(true);
+    setAuthError(null);
     try {
       await signInWithPopup(auth, googleProvider);
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        // User intentionally closed or dismissed the sign-in window; no error needed.
+        return;
+      }
+      if (code === 'auth/popup-blocked') {
+        setAuthError(
+          'Your browser blocked the Google sign-in window. Please allow pop-ups for this site and tap Sign In again.'
+        );
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          'This site domain is not yet authorized for Google Sign-In in Firebase Authentication settings.'
+        );
+      } else {
+        setAuthError('Unable to sign in with Google right now. Please try again in a moment.');
+      }
     } finally {
       setSyncingAuth(false);
     }
@@ -779,13 +1656,22 @@ export default function App() {
   const handleSignOut = async () => {
     loadedForUidRef.current = null;
     resetWorkspaceState();
-    await signOut(auth);
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore transient sign-out errors after local state reset
+    }
   };
 
   const courseColorMap = useMemo(
     () => new Map(courses.map((c) => [c.code.toUpperCase(), c.color])),
     [courses]
   );
+
+  const todayPendingCount = useMemo(() => {
+    const today = getTodayDateKey();
+    return todos.filter((t) => !t.completed && t.scheduledDate <= today).length;
+  }, [todos]);
 
   const userInitials = user
     ? (user.displayName || user.email || 'S')
@@ -798,62 +1684,83 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
       {/* Top Bar */}
-      <header className="sticky top-0 z-40 h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6">
-        <div className="max-w-7xl mx-auto h-full flex items-center justify-between gap-4">
-          {/* Brand */}
-          <div className="flex items-center gap-3 shrink-0">
-            <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 font-[family-name:var(--font-display)] whitespace-nowrap">
-              KlasVault
-            </span>
-          </div>
+      <header className="sticky top-0 z-40 h-14 sm:h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6">
+        <div className="max-w-7xl mx-auto h-full flex items-center justify-between gap-6">
+          {/* Zone 1: Brand */}
+          <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 font-[family-name:var(--font-display)] whitespace-nowrap shrink-0">
+            KlasVault
+          </span>
 
-          {/* Primary Two-Tab Navigation */}
+          {/* Zone 2: Clean Single-Line Navigation (Desktop) */}
           <nav
             aria-label="Primary workspace tabs"
-            className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200/70 dark:border-slate-700/60"
+            className="hidden md:flex items-center h-full gap-6"
           >
             <button
               type="button"
               onClick={() => setActiveTab('library')}
-              className={`inline-flex items-center gap-2 px-3 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center gap-2 h-full border-b-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'library'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  ? 'border-blue-600 text-slate-900 dark:text-slate-100'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               <BookOpen className="w-4 h-4 shrink-0" />
-              <span>Lecture Note Library</span>
+              <span>Library</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('chat')}
-              className={`inline-flex items-center gap-2 px-3 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center gap-2 h-full border-b-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'chat'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  ? 'border-blue-600 text-slate-900 dark:text-slate-100'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               <MessageSquareText className="w-4 h-4 shrink-0" />
-              <span>AI Study Chat</span>
+              <span>Study Chat</span>
               {chatAttachments.length > 0 && (
-                <span className="px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px] font-mono tabular-nums leading-none">
-                  {chatAttachments.length}
+                <span className="text-xs font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                  ({chatAttachments.length})
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('planner')}
+              className={`inline-flex items-center gap-2 h-full border-b-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'planner'
+                  ? 'border-blue-600 text-slate-900 dark:text-slate-100'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <CalendarClock className="w-4 h-4 shrink-0" />
+              <span>Study Planner</span>
+              {todayPendingCount > 0 && (
+                <span className="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                  ({todayPendingCount})
                 </span>
               )}
             </button>
           </nav>
 
-          {/* Right Controls */}
+          {/* Zone 3: Compact Tools & Account */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setUploadModalState({ open: true })}
-              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => setCalculatorOpen((open) => !open)}
+              aria-label="Open scientific calculator and math solver"
+              title="Calculator & Math Solver"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                calculatorOpen
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
             >
-              <Plus className="w-4 h-4 shrink-0" />
-              <span className="hidden md:inline">Upload Lecture Note</span>
-              <span className="md:hidden">Upload</span>
+              <Calculator className="w-4 h-4 shrink-0" />
+              <span>Calculator</span>
             </button>
 
             <button
@@ -861,14 +1768,14 @@ export default function App() {
               onClick={() => setDarkMode((d) => !d)}
               aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
               title={darkMode ? 'Light mode' : 'Dark mode'}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
             {isCloudConnected && user ? (
               <div className="inline-flex items-center gap-1.5 pl-1.5 border-l border-slate-200 dark:border-slate-800">
-                <span title={`Private vault synced as ${user.email}`} className="text-emerald-500">
+                <span title={`Signed in as ${user.email}`} className="text-emerald-500">
                   <Cloud className="w-4 h-4" />
                 </span>
                 {user.photoURL && !avatarFailed ? (
@@ -899,16 +1806,36 @@ export default function App() {
                 type="button"
                 onClick={() => void handleConnectCloud()}
                 disabled={syncingAuth}
-                title="Sign in with Google for private cross-device sync"
-                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+                title="Sign in with Google to access your notes on any device"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer shrink-0"
               >
                 <CloudOff className="w-3.5 h-3.5 text-slate-400" />
-                <span className="hidden sm:inline">{syncingAuth ? 'Signing in...' : 'Sign In'}</span>
+                <span>{syncingAuth ? 'Signing in...' : 'Sign In'}</span>
               </button>
             )}
           </div>
         </div>
       </header>
+
+      {/* Auth Notice Banner (only for actionable sign-in issues) */}
+      {authError && (
+        <div
+          role="alert"
+          className="bg-amber-500/10 border-b border-amber-500/20 px-4 sm:px-6 py-2.5"
+        >
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-3 text-xs font-medium text-amber-900 dark:text-amber-200">
+            <span>{authError}</span>
+            <button
+              type="button"
+              onClick={() => setAuthError(null)}
+              aria-label="Dismiss sign-in notice"
+              className="p-1 rounded hover:bg-amber-500/20 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Shared Course Import Confirmation Banner */}
       {sharedImportBanner && (
@@ -930,8 +1857,57 @@ export default function App() {
         </div>
       )}
 
+      {/* Optional Guest-to-Cloud Migration Banner */}
+      {guestPendingCounts && isCloudConnected && (
+        <div className="bg-blue-500/10 border-b border-blue-500/20 px-4 sm:px-6 py-2.5">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs font-medium text-blue-900 dark:text-blue-200">
+            <span>
+              You have unsaved guest items (
+              {[
+                guestPendingCounts.notes > 0
+                  ? `${guestPendingCounts.notes} ${guestPendingCounts.notes === 1 ? 'note' : 'notes'}`
+                  : null,
+                guestPendingCounts.chats > 0
+                  ? `${guestPendingCounts.chats} ${guestPendingCounts.chats === 1 ? 'AI chat' : 'AI chats'}`
+                  : null,
+                guestPendingCounts.flashcards > 0
+                  ? `${guestPendingCounts.flashcards} ${guestPendingCounts.flashcards === 1 ? 'card' : 'cards'}`
+                  : null,
+                guestPendingCounts.assessments > 0
+                  ? `${guestPendingCounts.assessments} ${guestPendingCounts.assessments === 1 ? 'grade' : 'grades'}`
+                  : null,
+                guestPendingCounts.todos > 0
+                  ? `${guestPendingCounts.todos} ${guestPendingCounts.todos === 1 ? 'task' : 'tasks'}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(', ')}
+              ) from before signing in. Move them to your account?
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={importingGuest}
+                onClick={() => void handleImportGuestToCloud()}
+                className="px-3 py-1 rounded-md text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+              >
+                {importingGuest ? 'Moving...' : 'Move to My Account'}
+              </button>
+              <button
+                type="button"
+                disabled={importingGuest}
+                onClick={() => void handleDiscardGuestItems()}
+                className="px-2.5 py-1 rounded-md text-xs border border-blue-500/30 hover:bg-blue-500/15 cursor-pointer"
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
-      <main className="flex-1">
+      <main className="flex-1 pb-16 md:pb-0">
         {activeTab === 'library' ? (
           <LibraryView
             storageUserId={activeUserId}
@@ -939,6 +1915,8 @@ export default function App() {
             onConnectCloud={() => void handleConnectCloud()}
             courses={courses}
             notes={notes}
+            flashcards={flashcards}
+            assessments={assessments}
             filter={libraryFilter}
             onFilterChange={setLibraryFilter}
             onOpenUpload={(defaultCourseCode) =>
@@ -949,8 +1927,14 @@ export default function App() {
             onOpenPractice={(note, mode) => setPracticeState({ note, mode })}
             onExamCramCourse={(code) => void handleExamCramCourse(code)}
             onDeleteNote={(note) => void handleDeleteNote(note)}
+            onOpenFlashcards={(courseCode) =>
+              setFlashcardsModalState({ open: true, courseCode, note: null })
+            }
+            onOpenGradebook={(courseCode) =>
+              setGradebookModalState({ open: true, courseCode })
+            }
           />
-        ) : (
+        ) : activeTab === 'chat' ? (
           <StudyChatView
             courses={courses}
             libraryNotes={notes}
@@ -975,20 +1959,92 @@ export default function App() {
             onSelectChatSession={handleSelectChatSession}
             onDeleteChatSession={handleDeleteChatSession}
             onNewChatSession={handleNewChatSession}
+            draftPrompt={chatDraftPrompt}
+            onConsumeDraftPrompt={() => setChatDraftPrompt(null)}
+            isCloudConnected={isCloudConnected}
+            onSaveResponseAsNote={handleSaveAiResponseAsNote}
+            onCreateFlashcardFromResponse={handleCreateFlashcardFromResponse}
+          />
+        ) : (
+          <StudyPlannerView
+            courses={courses}
+            notes={notes}
+            todos={todos}
+            onAddTodo={handleAddTodo}
+            onAddMultipleTodos={handleAddMultipleTodos}
+            onToggleTodo={handleToggleTodo}
+            onDeleteTodo={handleDeleteTodo}
+            onOpenNote={(note) => setReaderNote(note)}
           />
         )}
       </main>
+
+      {/* Mobile Bottom Workspace Bar */}
+      <nav
+        aria-label="Mobile workspace tabs"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-3"
+      >
+        <button
+          type="button"
+          onClick={() => setActiveTab('library')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+            activeTab === 'library'
+              ? 'text-blue-600 dark:text-blue-400'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <BookOpen className="w-4 h-4" />
+          <span>Library</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('chat')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+            activeTab === 'chat'
+              ? 'text-blue-600 dark:text-blue-400'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <MessageSquareText className="w-4 h-4" />
+          <span>
+            Study Chat{chatAttachments.length > 0 ? ` (${chatAttachments.length})` : ''}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('planner')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+            activeTab === 'planner'
+              ? 'text-blue-600 dark:text-blue-400'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <CalendarClock className="w-4 h-4" />
+          <span>Planner{todayPendingCount > 0 ? ` (${todayPendingCount})` : ''}</span>
+        </button>
+      </nav>
+
+      <CalculatorDrawer
+        open={calculatorOpen}
+        onClose={() => setCalculatorOpen(false)}
+        onAskTutor={handleAskTutorFromCalculator}
+      />
 
       <UploadNoteModal
         open={uploadModalState.open}
         courses={courses}
         defaultCourseCode={uploadModalState.defaultCourseCode}
+        isCloudConnected={isCloudConnected}
+        onConnectCloud={() => void handleConnectCloud()}
         onClose={() => setUploadModalState({ open: false })}
         onPublish={handlePublishNote}
       />
 
       <DocumentReaderModal
         storageUserId={activeUserId}
+        isCloudConnected={isCloudConnected}
         note={readerNote}
         courseColor={
           readerNote ? courseColorMap.get(readerNote.courseCode.toUpperCase()) : undefined
@@ -996,10 +2052,15 @@ export default function App() {
         onClose={() => setReaderNote(null)}
         onAskAI={(note) => void handleAskAIWithNote(note)}
         onOpenPractice={(note, mode) => setPracticeState({ note, mode })}
+        onUpdateNote={handleUpdateNote}
+        onOpenFlashcardsForNote={(note) =>
+          setFlashcardsModalState({ open: true, courseCode: note.courseCode, note })
+        }
       />
 
       <PracticeModal
         storageUserId={activeUserId}
+        isCloudConnected={isCloudConnected}
         note={practiceState?.note || null}
         initialMode={practiceState?.mode || 'quiz'}
         courseColor={
@@ -1010,6 +2071,31 @@ export default function App() {
         onClose={() => setPracticeState(null)}
         onMasterNote={handleMasterNote}
         onAskAI={(note) => void handleAskAIWithNote(note)}
+      />
+
+      <FlashcardsModal
+        open={flashcardsModalState.open}
+        courses={courses}
+        notes={notes}
+        flashcards={flashcards}
+        initialCourseCode={flashcardsModalState.courseCode}
+        initialNote={flashcardsModalState.note}
+        onClose={() => setFlashcardsModalState({ open: false })}
+        onCreateFlashcard={handleCreateFlashcard}
+        onReviewFlashcard={handleReviewFlashcard}
+        onDeleteFlashcard={handleDeleteFlashcard}
+      />
+
+      <CourseGradebookModal
+        open={gradebookModalState.open}
+        courses={courses}
+        assessments={assessments}
+        initialCourseCode={gradebookModalState.courseCode}
+        onClose={() => setGradebookModalState({ open: false })}
+        onAddAssessment={handleAddAssessment}
+        onUpdateAssessment={handleUpdateAssessment}
+        onDeleteAssessment={handleDeleteAssessment}
+        onAddToPlanner={handleAddTodo}
       />
     </div>
   );

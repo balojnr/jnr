@@ -9,6 +9,7 @@ import {
   Download,
   FileText,
   Files,
+  GraduationCap,
   Image as ImageIcon,
   Layers,
   Lock,
@@ -16,14 +17,17 @@ import {
   Plus,
   Search,
   Share2,
+  StickyNote,
   Trash2,
 } from 'lucide-react';
-import { getFileBlob } from '../lib/localStore';
+import { resolveNoteBlob } from '../lib/vaultService';
 import { buildCourseShareUrl } from '../lib/shareCourse';
 import {
   formatBytes,
   formatDateMs,
+  type CourseAssessment,
   type CourseFolder,
+  type Flashcard,
   type LectureNote,
 } from '../types/vault';
 import type { PracticeMode } from './PracticeModal';
@@ -36,6 +40,8 @@ interface LibraryViewProps {
   onConnectCloud: () => void;
   courses: CourseFolder[];
   notes: LectureNote[];
+  flashcards: Flashcard[];
+  assessments: CourseAssessment[];
   filter: LibraryFilter;
   onFilterChange: (filter: LibraryFilter) => void;
   onOpenUpload: (defaultCourseCode?: string) => void;
@@ -44,6 +50,8 @@ interface LibraryViewProps {
   onOpenPractice: (note: LectureNote, mode: PracticeMode) => void;
   onExamCramCourse: (courseCode: string) => void;
   onDeleteNote: (note: LectureNote) => void;
+  onOpenFlashcards: (courseCode?: string) => void;
+  onOpenGradebook: (courseCode?: string) => void;
 }
 
 function buildReadableExcerpt(markdown: string): string {
@@ -62,6 +70,8 @@ export function LibraryView({
   onConnectCloud,
   courses,
   notes,
+  flashcards,
+  assessments,
   filter,
   onFilterChange,
   onOpenUpload,
@@ -70,6 +80,8 @@ export function LibraryView({
   onOpenPractice,
   onExamCramCourse,
   onDeleteNote,
+  onOpenFlashcards,
+  onOpenGradebook,
 }: LibraryViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -80,25 +92,60 @@ export function LibraryView({
     [courses]
   );
 
+  const nowMs = Date.now();
+
+  const totalDueFlashcards = useMemo(
+    () => flashcards.filter((c) => c.nextReviewAtMs <= nowMs).length,
+    [flashcards, nowMs]
+  );
+
   const courseStats = useMemo(() => {
     const map = new Map<
       string,
-      { total: number; mastered: number; pct: number; notes: LectureNote[] }
+      {
+        total: number;
+        mastered: number;
+        pct: number;
+        notes: LectureNote[];
+        dueCards: number;
+        totalCards: number;
+        currentAvg: number | null;
+      }
     >();
     for (const c of courses) {
       const codeKey = c.code.toUpperCase();
       const matching = notes.filter((n) => n.courseCode.toUpperCase() === codeKey);
       const mastered = matching.filter((n) => Boolean(n.mastered)).length;
       const pct = matching.length > 0 ? Math.round((mastered / matching.length) * 100) : 0;
+
+      const courseCards = flashcards.filter((f) => f.courseCode.toUpperCase() === codeKey);
+      const dueCards = courseCards.filter((f) => f.nextReviewAtMs <= nowMs).length;
+
+      const graded = assessments.filter(
+        (a) =>
+          a.courseCode.toUpperCase() === codeKey &&
+          a.completed &&
+          typeof a.scorePercent === 'number'
+      );
+      const gradedWeight = graded.reduce((sum, a) => sum + a.weightPercent, 0);
+      const weightedSum = graded.reduce(
+        (sum, a) => sum + ((a.scorePercent ?? 0) * a.weightPercent) / 100,
+        0
+      );
+      const currentAvg = gradedWeight > 0 ? (weightedSum / gradedWeight) * 100 : null;
+
       map.set(codeKey, {
         total: matching.length,
         mastered,
         pct,
         notes: matching,
+        dueCards,
+        totalCards: courseCards.length,
+        currentAvg,
       });
     }
     return map;
-  }, [courses, notes]);
+  }, [courses, notes, flashcards, assessments, nowMs]);
 
   const recentThresholdMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
 
@@ -131,9 +178,9 @@ export function LibraryView({
   }, [notes, filter, searchQuery, courseMap, recentThresholdMs]);
 
   const handleDirectDownload = async (note: LectureNote) => {
-    const stored = await getFileBlob(storageUserId, note.id);
+    const resolvedBlob = await resolveNoteBlob(storageUserId, isCloudConnected, note);
     const blob =
-      stored?.blob ||
+      resolvedBlob ||
       new Blob([note.contentText || note.title], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
@@ -226,6 +273,44 @@ export function LibraryView({
             </div>
           </div>
 
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+            <span className="block px-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Semester Tools
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenFlashcards(activeCourseDefault)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-2.5">
+                <Layers className="w-4 h-4 text-amber-500 shrink-0" />
+                <span>Flashcards</span>
+              </span>
+              <span
+                className={`text-xs font-mono tabular-nums ${
+                  totalDueFlashcards > 0
+                    ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                    : 'text-slate-400'
+                }`}
+              >
+                {totalDueFlashcards > 0 ? `${totalDueFlashcards} due` : flashcards.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenGradebook(activeCourseDefault)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-2.5">
+                <GraduationCap className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span>Course Gradebook</span>
+              </span>
+              <span className="text-xs font-mono tabular-nums text-slate-400">
+                {assessments.length}
+              </span>
+            </button>
+          </div>
+
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between px-2 mb-2.5">
               <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -252,6 +337,9 @@ export function LibraryView({
                     mastered: 0,
                     pct: 0,
                     notes: [],
+                    dueCards: 0,
+                    totalCards: 0,
+                    currentAvg: null,
                   };
                   const isSelected = filter.toUpperCase() === course.code.toUpperCase();
                   const isCopied = copiedCourseCode === course.code.toUpperCase();
@@ -410,6 +498,28 @@ export function LibraryView({
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    onClick={() => onOpenFlashcards(activeCourse.code)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Layers className="w-3.5 h-3.5 text-amber-500" />
+                    <span>
+                      Flashcards{activeCourseStats.dueCards > 0 ? ` (${activeCourseStats.dueCards} due)` : ''}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenGradebook(activeCourse.code)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <GraduationCap className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>
+                      Gradebook{activeCourseStats.currentAvg !== null ? ` (${activeCourseStats.currentAvg.toFixed(1)}%)` : ''}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => void handleShareCourseLink(activeCourse)}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
@@ -466,6 +576,9 @@ export function LibraryView({
                     mastered: 0,
                     pct: 0,
                     notes: [],
+                    dueCards: 0,
+                    totalCards: 0,
+                    currentAvg: null,
                   };
                   const isCopied = copiedCourseCode === course.code.toUpperCase();
 
@@ -520,9 +633,14 @@ export function LibraryView({
 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-                          <span>Readiness</span>
+                          <span>
+                            {stats.currentAvg !== null
+                              ? `Grade: ${stats.currentAvg.toFixed(1)}%`
+                              : 'Readiness'}
+                          </span>
                           <span className="font-mono tabular-nums">
                             {stats.mastered}/{stats.total} mastered · {stats.pct}%
+                            {stats.dueCards > 0 ? ` · ${stats.dueCards} due` : ''}
                           </span>
                         </div>
                         <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
@@ -552,7 +670,9 @@ export function LibraryView({
               </h3>
               <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mb-5">
                 {notes.length === 0
-                  ? 'Every account starts with a completely clean, private workspace. Upload your first PDF, Word doc, text file, or whiteboard photo to get started.'
+                  ? isCloudConnected
+                    ? 'Every account starts with a clean, private space. Upload your first PDF, Word doc, text file, or whiteboard photo to get started.'
+                    : 'Sign in with Google once so your notes, photos, and study chats automatically appear on your phone, tablet, and computer.'
                   : 'Try clearing your search query or upload a new lecture note to this course folder.'}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-3">
@@ -568,24 +688,28 @@ export function LibraryView({
                     Show All Notes
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => onOpenUpload(activeCourseDefault)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Upload Lecture Note</span>
-                </button>
                 {!isCloudConnected && (
                   <button
                     type="button"
                     onClick={onConnectCloud}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
                   >
-                    <Cloud className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                    <span>Sign in with Google</span>
+                    <Cloud className="w-4 h-4" />
+                    <span>Continue with Google</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => onOpenUpload(activeCourseDefault)}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg cursor-pointer ${
+                    isCloudConnected
+                      ? 'bg-blue-600 text-white hover:bg-blue-700'
+                      : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Upload Lecture Note</span>
+                </button>
               </div>
             </div>
           ) : (
@@ -624,6 +748,15 @@ export function LibraryView({
                           <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
                             {formatDateMs(note.createdAtMs)} · {formatBytes(note.fileSize)}
                           </span>
+
+                          {isCloudConnected && (note.fileChunkCount || note.storagePath) && (
+                            <span
+                              title="Original file synced across devices"
+                              className="inline-flex items-center text-emerald-500 shrink-0"
+                            >
+                              <Cloud className="w-3.5 h-3.5" />
+                            </span>
+                          )}
                         </div>
 
                         <div
@@ -687,13 +820,24 @@ export function LibraryView({
                         {note.title}
                       </h3>
 
-                      <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mb-3">
-                        {note.mimeType.startsWith('image/') ? (
-                          <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-                        ) : (
-                          <FileText className="w-3.5 h-3.5 shrink-0" />
+                      <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-3">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {note.mimeType.startsWith('image/') ? (
+                            <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <FileText className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span className="truncate">{note.fileName}</span>
+                        </div>
+                        {note.personalNotes?.trim() && (
+                          <span
+                            title="Includes your personal margin notes"
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400 shrink-0"
+                          >
+                            <StickyNote className="w-3 h-3" />
+                            <span>Margin notes</span>
+                          </span>
                         )}
-                        <span className="truncate">{note.fileName}</span>
                       </div>
 
                       <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-3 mb-3">

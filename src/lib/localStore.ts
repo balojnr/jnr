@@ -1,9 +1,12 @@
 import {
   sanitizeId,
   type ChatSession,
+  type CourseAssessment,
   type CourseFolder,
+  type Flashcard,
   type LectureNote,
   type QuizResultRecord,
+  type StudyTodoItem,
 } from '../types/vault';
 
 const IDB_NAME = 'klasvault_user_blobs_db';
@@ -41,6 +44,18 @@ function chatsKey(userId: string): string {
 
 function quizResultsKey(userId: string): string {
   return `${getPrefix(userId)}_quiz_results`;
+}
+
+function todosKey(userId: string): string {
+  return `${getPrefix(userId)}_todos`;
+}
+
+function flashcardsKey(userId: string): string {
+  return `${getPrefix(userId)}_flashcards`;
+}
+
+function assessmentsKey(userId: string): string {
+  return `${getPrefix(userId)}_assessments`;
 }
 
 function blobRecordKey(userId: string, noteId: string): string {
@@ -144,17 +159,26 @@ export function loadUserScopedLibrary(userId: string): {
   notes: LectureNote[];
   chats: ChatSession[];
   quizResults: QuizResultRecord[];
+  todos: StudyTodoItem[];
+  flashcards: Flashcard[];
+  assessments: CourseAssessment[];
 } {
   try {
     const rawCourses = window.localStorage.getItem(coursesKey(userId));
     const rawNotes = window.localStorage.getItem(notesKey(userId));
     const rawChats = window.localStorage.getItem(chatsKey(userId));
     const rawQuizResults = window.localStorage.getItem(quizResultsKey(userId));
+    const rawTodos = window.localStorage.getItem(todosKey(userId));
+    const rawFlashcards = window.localStorage.getItem(flashcardsKey(userId));
+    const rawAssessments = window.localStorage.getItem(assessmentsKey(userId));
 
     const courses = rawCourses ? (JSON.parse(rawCourses) as CourseFolder[]) : [];
     const notes = rawNotes ? (JSON.parse(rawNotes) as LectureNote[]) : [];
     const chats = rawChats ? (JSON.parse(rawChats) as ChatSession[]) : [];
     const quizResults = rawQuizResults ? (JSON.parse(rawQuizResults) as QuizResultRecord[]) : [];
+    const todos = rawTodos ? (JSON.parse(rawTodos) as StudyTodoItem[]) : [];
+    const flashcards = rawFlashcards ? (JSON.parse(rawFlashcards) as Flashcard[]) : [];
+    const assessments = rawAssessments ? (JSON.parse(rawAssessments) as CourseAssessment[]) : [];
 
     return {
       courses: Array.isArray(courses)
@@ -169,9 +193,18 @@ export function loadUserScopedLibrary(userId: string): {
       quizResults: Array.isArray(quizResults)
         ? quizResults.filter((q) => !q.ownerId || q.ownerId === userId)
         : [],
+      todos: Array.isArray(todos)
+        ? todos.filter((t) => !t.ownerId || t.ownerId === userId)
+        : [],
+      flashcards: Array.isArray(flashcards)
+        ? flashcards.filter((f) => !f.ownerId || f.ownerId === userId)
+        : [],
+      assessments: Array.isArray(assessments)
+        ? assessments.filter((a) => !a.ownerId || a.ownerId === userId)
+        : [],
     };
   } catch {
-    return { courses: [], notes: [], chats: [], quizResults: [] };
+    return { courses: [], notes: [], chats: [], quizResults: [], todos: [], flashcards: [], assessments: [] };
   }
 }
 
@@ -202,6 +235,30 @@ export function saveUserChats(userId: string, chats: ChatSession[]): void {
 export function saveUserQuizResults(userId: string, results: QuizResultRecord[]): void {
   try {
     window.localStorage.setItem(quizResultsKey(userId), JSON.stringify(results));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+export function saveUserTodos(userId: string, todos: StudyTodoItem[]): void {
+  try {
+    window.localStorage.setItem(todosKey(userId), JSON.stringify(todos));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+export function saveUserFlashcards(userId: string, flashcards: Flashcard[]): void {
+  try {
+    window.localStorage.setItem(flashcardsKey(userId), JSON.stringify(flashcards));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+export function saveUserAssessments(userId: string, assessments: CourseAssessment[]): void {
+  try {
+    window.localStorage.setItem(assessmentsKey(userId), JSON.stringify(assessments));
   } catch {
     // Ignore storage quota issues
   }

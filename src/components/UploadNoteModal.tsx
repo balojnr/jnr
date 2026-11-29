@@ -13,6 +13,8 @@ interface UploadNoteModalProps {
   open: boolean;
   courses: CourseFolder[];
   defaultCourseCode?: string;
+  isCloudConnected?: boolean;
+  onConnectCloud?: () => void;
   onClose: () => void;
   onPublish: (payload: {
     file: File;
@@ -48,10 +50,14 @@ export function UploadNoteModal({
   open,
   courses,
   defaultCourseCode,
+  isCloudConnected = true,
+  onConnectCloud,
   onClose,
   onPublish,
 }: UploadNoteModalProps) {
+  const [mode, setMode] = useState<'upload' | 'write'>('upload');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [writtenBody, setWrittenBody] = useState('');
   const [courseCode, setCourseCode] = useState(defaultCourseCode || courses[0]?.code || '');
   const [title, setTitle] = useState('');
   const [publishing, setPublishing] = useState(false);
@@ -60,9 +66,11 @@ export function UploadNoteModal({
 
   useEffect(() => {
     if (!open) return;
+    setMode('upload');
     setCourseCode(defaultCourseCode || courses[0]?.code || '');
     setTitle('');
     setSelectedFile(null);
+    setWrittenBody('');
     setError(null);
     setStatusText('');
   }, [open, defaultCourseCode, courses]);
@@ -106,14 +114,47 @@ export function UploadNoteModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedFile) {
-      setError('Please choose a lecture file to upload.');
-      return;
-    }
-
     const cleanCode = normalizeCourseCode(courseCode);
     if (!cleanCode) {
       setError('Please enter or select a course code.');
+      return;
+    }
+
+    if (mode === 'write') {
+      const cleanBody = writtenBody.trim();
+      const cleanTitle = title.trim();
+      if (!cleanTitle && !cleanBody) {
+        setError('Please enter a title or write your lecture notes.');
+        return;
+      }
+      const finalTitle = cleanTitle || cleanBody.split('\n')[0].slice(0, 80) || 'Class Note';
+      const safeFileSlug = finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) || 'note';
+      const file = new File([cleanBody || finalTitle], `${safeFileSlug}.md`, {
+        type: 'text/markdown',
+      });
+      setPublishing(true);
+      setError(null);
+      try {
+        setStatusText(isCloudConnected ? 'Saving & syncing to your devices...' : 'Saving to Library...');
+        await onPublish({
+          file,
+          courseCode: cleanCode,
+          title: finalTitle,
+          topics: [],
+          contentText: cleanBody,
+        });
+        onClose();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save note.');
+      } finally {
+        setPublishing(false);
+        setStatusText('');
+      }
+      return;
+    }
+
+    if (!selectedFile) {
+      setError('Please choose a lecture file to upload.');
       return;
     }
 
@@ -133,7 +174,7 @@ export function UploadNoteModal({
 
       setStatusText('Indexing readable text & topics...');
       const slowTimer = window.setTimeout(() => {
-        setStatusText('Connecting to AI tutor...');
+        setStatusText('Finishing text extraction...');
       }, 1500);
       let extracted;
       try {
@@ -148,7 +189,7 @@ export function UploadNoteModal({
         window.clearTimeout(slowTimer);
       }
 
-      setStatusText('Publishing to Library...');
+      setStatusText(isCloudConnected ? 'Syncing file across your devices...' : 'Saving to Library...');
       await onPublish({
         file: selectedFile,
         courseCode: cleanCode,
@@ -190,39 +231,102 @@ export function UploadNoteModal({
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-5">
-          <div
-            {...getRootProps()}
-            className={`border border-dashed rounded-xl p-7 text-center transition-colors cursor-pointer ${
-              isDragActive
-                ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/30'
-                : 'border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-400 dark:hover:border-slate-600'
-            }`}
-          >
-            <input {...getInputProps()} disabled={publishing} />
-            <div className="mx-auto w-10 h-10 rounded-lg bg-blue-600/10 border border-blue-600/20 flex items-center justify-center mb-3">
-              <Upload className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+          {!isCloudConnected && onConnectCloud && (
+            <div className="px-3.5 py-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-900/60 flex items-center justify-between gap-3">
+              <span className="text-xs text-blue-900 dark:text-blue-200">
+                Sign in with Google first if you also want this note on your phone.
+              </span>
+              <button
+                type="button"
+                onClick={onConnectCloud}
+                className="px-2.5 py-1 rounded-md text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 shrink-0 cursor-pointer"
+              >
+                Sign in
+              </button>
             </div>
-            {selectedFile ? (
-              <div>
-                <p className="text-sm font-medium text-slate-900 dark:text-slate-100 flex items-center justify-center gap-2">
-                  <FileText className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                  <span className="truncate max-w-xs">{selectedFile.name}</span>
-                </p>
-                <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1">
-                  {formatBytes(selectedFile.size)} · Click or drop to replace
-                </p>
-              </div>
-            ) : (
-              <div>
-                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                  {isDragActive ? 'Drop lecture note here' : 'Drop PDF, Word doc, text, or board photo'}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Supports PDF, DOCX, TXT, MD, PNG, JPG up to 20 MB
-                </p>
-              </div>
-            )}
+          )}
+
+          <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800 w-full">
+            <button
+              type="button"
+              disabled={publishing}
+              onClick={() => setMode('upload')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                mode === 'upload'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Upload File (PDF / DOCX / Photo)
+            </button>
+            <button
+              type="button"
+              disabled={publishing}
+              onClick={() => setMode('write')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                mode === 'write'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Write Note Directly
+            </button>
           </div>
+
+          {mode === 'upload' ? (
+            <div
+              {...getRootProps()}
+              className={`border border-dashed rounded-xl p-7 text-center transition-colors cursor-pointer ${
+                isDragActive
+                  ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/30'
+                  : 'border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-400 dark:hover:border-slate-600'
+              }`}
+            >
+              <input {...getInputProps()} disabled={publishing} />
+              <div className="mx-auto w-10 h-10 rounded-lg bg-blue-600/10 border border-blue-600/20 flex items-center justify-center mb-3">
+                <Upload className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+              </div>
+              {selectedFile ? (
+                <div>
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100 flex items-center justify-center gap-2">
+                    <FileText className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <span className="truncate max-w-xs">{selectedFile.name}</span>
+                  </p>
+                  <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1">
+                    {formatBytes(selectedFile.size)} · Click or drop to replace
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    {isDragActive ? 'Drop lecture note here' : 'Drop PDF, Word doc, text, or board photo'}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Supports PDF, DOCX, TXT, MD, PNG, JPG up to 20 MB
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div>
+              <label
+                htmlFor="direct-note-body"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Lecture Notes / Formulas / Summary
+              </label>
+              <textarea
+                id="direct-note-body"
+                rows={6}
+                maxLength={VAULT_LIMITS.CONTENT_TEXT_MAX}
+                value={writtenBody}
+                disabled={publishing}
+                onChange={(e) => setWrittenBody(e.target.value)}
+                placeholder="Write or paste your lecture notes, key definitions, or formulas..."
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+              />
+            </div>
+          )}
 
           <div className="space-y-2">
             <label
@@ -305,11 +409,14 @@ export function UploadNoteModal({
               </button>
               <button
                 type="submit"
-                disabled={publishing || !selectedFile}
+                disabled={
+                  publishing ||
+                  (mode === 'upload' ? !selectedFile : !writtenBody.trim() && !title.trim())
+                }
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
                 {publishing && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>{publishing ? 'Publishing...' : 'Publish to Library'}</span>
+                <span>{publishing ? 'Saving...' : 'Save to Library'}</span>
               </button>
             </div>
           </div>

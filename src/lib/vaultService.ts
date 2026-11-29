@@ -1,22 +1,39 @@
 import type { User } from 'firebase/auth';
 import {
+  collection,
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  deleteObject,
+  getBlob as getStorageBlob,
+  getDownloadURL,
+  ref as storageRef,
+  uploadBytes,
+} from 'firebase/storage';
+import { db, handleFirestoreError, OperationType, storage } from './firebase';
+import { getFileBlob, saveFileBlob } from './localStore';
 import {
   type ChatAttachment,
   type ChatMessage,
   type ChatSession,
+  type CourseAssessment,
   type CourseFolder,
   type ExtractResponse,
+  type Flashcard,
   type LectureNote,
+  type MathSolverResponse,
   type QuantLabResponse,
   type QuizResponse,
+  type StudyPlanResponse,
+  type StudyTodoItem,
   VAULT_LIMITS,
   normalizeCourseCode,
   sanitizeId,
@@ -93,22 +110,54 @@ export async function createCloudNote(note: LectureNote, ownerId: string): Promi
   const safeUid = sanitizeId(ownerId);
   const safeId = sanitizeId(note.id);
   const path = `users/${safeUid}/notes/${safeId}`;
+  const payload: Record<string, unknown> = {
+    ownerId: safeUid,
+    visibility: note.visibility || 'private',
+    courseCode: normalizeCourseCode(note.courseCode),
+    title: (note.title.trim() || note.fileName).slice(0, VAULT_LIMITS.TITLE_MAX),
+    fileName: note.fileName.trim().slice(0, VAULT_LIMITS.FILE_NAME_MAX) || 'note.txt',
+    mimeType: note.mimeType.trim().slice(0, VAULT_LIMITS.MIME_TYPE_MAX) || 'text/plain',
+    fileSize: Math.max(0, Math.round(note.fileSize)),
+    contentText: (note.contentText || '').slice(0, VAULT_LIMITS.CONTENT_TEXT_MAX),
+    topics: sanitizeTopics(note.topics || []),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (note.personalNotes?.trim()) {
+    payload.personalNotes = note.personalNotes.slice(0, VAULT_LIMITS.PERSONAL_NOTES_MAX);
+  }
   try {
-    await setDoc(doc(db, 'users', safeUid, 'notes', safeId), {
-      ownerId: safeUid,
-      visibility: note.visibility || 'private',
-      courseCode: normalizeCourseCode(note.courseCode),
-      title: (note.title.trim() || note.fileName).slice(0, VAULT_LIMITS.TITLE_MAX),
-      fileName: note.fileName.trim().slice(0, VAULT_LIMITS.FILE_NAME_MAX) || 'note.txt',
-      mimeType: note.mimeType.trim().slice(0, VAULT_LIMITS.MIME_TYPE_MAX) || 'text/plain',
-      fileSize: Math.max(0, Math.round(note.fileSize)),
-      contentText: (note.contentText || '').slice(0, VAULT_LIMITS.CONTENT_TEXT_MAX),
-      topics: sanitizeTopics(note.topics || []),
-      createdAt: serverTimestamp(),
+    await setDoc(doc(db, 'users', safeUid, 'notes', safeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCloudNote(
+  ownerId: string,
+  noteId: string,
+  patch: {
+    courseCode: string;
+    title: string;
+    contentText: string;
+    personalNotes?: string;
+    topics: string[];
+  }
+): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(noteId);
+  const path = `users/${safeUid}/notes/${safeId}`;
+  try {
+    await updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+      courseCode: normalizeCourseCode(patch.courseCode),
+      title: (patch.title.trim() || 'Lecture Note').slice(0, VAULT_LIMITS.TITLE_MAX),
+      contentText: (patch.contentText || '').slice(0, VAULT_LIMITS.CONTENT_TEXT_MAX),
+      personalNotes: (patch.personalNotes || '').slice(0, VAULT_LIMITS.PERSONAL_NOTES_MAX),
+      topics: sanitizeTopics(patch.topics || []),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -134,11 +183,195 @@ export async function markCloudNoteMastered(
   }
 }
 
-export async function deleteCloudNote(ownerId: string, noteId: string): Promise<void> {
+const FILE_CHUNK_CHAR_SIZE = 400_000;
+const MAX_FILE_CHUNKS = 40;
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to encode file bytes.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binaryStr = atob(base64);
+  const len = binaryStr.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
+}
+
+export async function uploadCloudNoteFile(
+  ownerId: string,
+  note: LectureNote,
+  file: Blob
+): Promise<'chunks' | 'storage' | 'failed'> {
   const safeUid = sanitizeId(ownerId);
-  const safeId = sanitizeId(noteId);
+  const safeId = sanitizeId(note.id);
+  const safeName = (note.fileName || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+  const objectPath = `users/${safeUid}/notes/${safeId}/${safeName}`;
+
+  // 1. Primary path for files up to ~12 MB: fast parallel Firestore binary chunks so
+  // files open immediately on any device without waiting on Storage timeouts.
+  try {
+    const base64 = await blobToBase64(file);
+    if (base64) {
+      const totalChunks = Math.ceil(base64.length / FILE_CHUNK_CHAR_SIZE);
+      if (totalChunks <= MAX_FILE_CHUNKS) {
+        const indices = Array.from({ length: totalChunks }, (_, idx) => idx);
+        for (let b = 0; b < indices.length; b += 4) {
+          const batch = indices.slice(b, b + 4);
+          await Promise.all(
+            batch.map((i) => {
+              const slice = base64.slice(i * FILE_CHUNK_CHAR_SIZE, (i + 1) * FILE_CHUNK_CHAR_SIZE);
+              const chunkId = sanitizeId(`chunk_${String(i).padStart(3, '0')}`);
+              return setDoc(doc(db, 'users', safeUid, 'notes', safeId, 'chunks', chunkId), {
+                ownerId: safeUid,
+                noteId: safeId,
+                index: i,
+                data: slice,
+                createdAt: serverTimestamp(),
+              });
+            })
+          );
+        }
+
+        await updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+          fileChunkCount: totalChunks,
+          updatedAt: serverTimestamp(),
+        });
+        return 'chunks';
+      }
+    }
+  } catch (error) {
+    console.warn('Cloud chunk upload warning, trying Storage fallback:', error);
+  }
+
+  // 2. Fallback for oversized files (>12 MB): Firebase Storage
+  try {
+    const fileRef = storageRef(storage, objectPath);
+    await Promise.race([
+      uploadBytes(fileRef, file, {
+        contentType: note.mimeType || 'application/octet-stream',
+      }),
+      new Promise<never>((_, reject) =>
+        window.setTimeout(() => reject(new Error('Storage upload timeout')), 8000)
+      ),
+    ]);
+
+    await updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+      storagePath: objectPath.slice(0, 500),
+      updatedAt: serverTimestamp(),
+    });
+    return 'storage';
+  } catch (error) {
+    console.warn('Cloud file sync warning:', error);
+    return 'failed';
+  }
+}
+
+export async function downloadCloudNoteFile(
+  ownerId: string,
+  note: LectureNote
+): Promise<Blob | null> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(note.id);
+
+  if (note.storagePath) {
+    try {
+      const fileRef = storageRef(storage, note.storagePath);
+      return await getStorageBlob(fileRef);
+    } catch {
+      try {
+        const url = await getDownloadURL(storageRef(storage, note.storagePath));
+        const res = await fetch(url);
+        if (res.ok) return await res.blob();
+      } catch {
+        // Fall through to chunk lookup if present
+      }
+    }
+  }
+
+  if (note.fileChunkCount && note.fileChunkCount > 0) {
+    try {
+      const chunksSnap = await getDocs(
+        query(
+          collection(db, 'users', safeUid, 'notes', safeId, 'chunks'),
+          where('ownerId', '==', safeUid)
+        )
+      );
+      if (!chunksSnap.empty) {
+        const ordered = chunksSnap.docs
+          .map((d) => d.data() as { index?: number; data?: string })
+          .filter((c) => typeof c.data === 'string')
+          .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+        const joined = ordered.map((c) => c.data || '').join('');
+        if (joined) {
+          return base64ToBlob(joined, note.mimeType);
+        }
+      }
+    } catch (error) {
+      console.warn('Cloud chunk download warning:', error);
+    }
+  }
+
+  return null;
+}
+
+export async function resolveNoteBlob(
+  storageUserId: string,
+  isCloudConnected: boolean,
+  note: LectureNote
+): Promise<Blob | null> {
+  const local = await getFileBlob(storageUserId, note.id);
+  if (local?.blob) return local.blob;
+
+  if (!isCloudConnected) return null;
+
+  const cloudBlob = await downloadCloudNoteFile(storageUserId, note);
+  if (cloudBlob) {
+    await saveFileBlob(storageUserId, note.id, cloudBlob, note.contentText);
+    return cloudBlob;
+  }
+
+  return null;
+}
+
+export async function deleteCloudNote(ownerId: string, note: LectureNote): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(note.id);
   const path = `users/${safeUid}/notes/${safeId}`;
   try {
+    if (note.storagePath) {
+      try {
+        await deleteObject(storageRef(storage, note.storagePath));
+      } catch {
+        // Ignore missing storage object
+      }
+    }
+
+    if (note.fileChunkCount && note.fileChunkCount > 0) {
+      try {
+        const chunksSnap = await getDocs(
+          query(
+            collection(db, 'users', safeUid, 'notes', safeId, 'chunks'),
+            where('ownerId', '==', safeUid)
+          )
+        );
+        await Promise.all(chunksSnap.docs.map((d) => deleteDoc(d.ref)));
+      } catch {
+        // Ignore chunk cleanup failure
+      }
+    }
+
     await deleteDoc(doc(db, 'users', safeUid, 'notes', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -208,6 +441,209 @@ export async function deleteCloudChatSession(ownerId: string, chatId: string): P
   }
 }
 
+export async function createCloudTodo(ownerId: string, todo: StudyTodoItem): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(todo.id);
+  const path = `users/${safeUid}/todos/${safeId}`;
+  const payload: Record<string, unknown> = {
+    ownerId: safeUid,
+    visibility: todo.visibility || 'private',
+    title: (todo.title.trim() || 'Study task').slice(0, VAULT_LIMITS.TITLE_MAX),
+    scheduledDate: /^\d{4}-\d{2}-\d{2}$/.test(todo.scheduledDate)
+      ? todo.scheduledDate
+      : new Date().toISOString().slice(0, 10),
+    timeSlot: todo.timeSlot || 'anytime',
+    durationMinutes: Math.max(5, Math.min(480, Math.round(todo.durationMinutes || 30))),
+    priority: todo.priority || 'medium',
+    completed: Boolean(todo.completed),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (todo.notes?.trim()) payload.notes = todo.notes.trim().slice(0, VAULT_LIMITS.TODO_NOTES_MAX);
+  if (todo.courseCode?.trim()) payload.courseCode = normalizeCourseCode(todo.courseCode);
+  if (todo.noteId?.trim()) payload.noteId = sanitizeId(todo.noteId);
+  if (todo.noteTitle?.trim()) payload.noteTitle = todo.noteTitle.trim().slice(0, VAULT_LIMITS.TITLE_MAX);
+  if (todo.startTime?.trim()) payload.startTime = todo.startTime.trim().slice(0, 16);
+  if (typeof todo.completedAtMs === 'number') {
+    payload.completedAtMs = Math.max(0, Math.round(todo.completedAtMs));
+  }
+
+  try {
+    await setDoc(doc(db, 'users', safeUid, 'todos', safeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function toggleCloudTodo(
+  ownerId: string,
+  todoId: string,
+  completed: boolean
+): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(todoId);
+  const path = `users/${safeUid}/todos/${safeId}`;
+  try {
+    await updateDoc(doc(db, 'users', safeUid, 'todos', safeId), {
+      completed,
+      completedAtMs: completed ? Date.now() : 0,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudTodo(ownerId: string, todoId: string): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(todoId);
+  const path = `users/${safeUid}/todos/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', safeUid, 'todos', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createCloudFlashcard(ownerId: string, card: Flashcard): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(card.id);
+  const path = `users/${safeUid}/flashcards/${safeId}`;
+  const payload: Record<string, unknown> = {
+    ownerId: safeUid,
+    courseCode: normalizeCourseCode(card.courseCode),
+    front: card.front.trim().slice(0, VAULT_LIMITS.FLASHCARD_FRONT_MAX) || 'Question',
+    back: card.back.trim().slice(0, VAULT_LIMITS.FLASHCARD_BACK_MAX) || 'Answer',
+    intervalDays: Math.max(0, Math.min(3650, Math.round(card.intervalDays || 0))),
+    repetitions: Math.max(0, Math.min(1000, Math.round(card.repetitions || 0))),
+    easeFactor: Math.max(1.3, Math.min(5.0, Number(card.easeFactor || 2.5))),
+    nextReviewAtMs: Math.max(0, Math.round(card.nextReviewAtMs || Date.now())),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (card.noteId?.trim()) payload.noteId = sanitizeId(card.noteId);
+  if (card.noteTitle?.trim()) payload.noteTitle = card.noteTitle.trim().slice(0, VAULT_LIMITS.TITLE_MAX);
+  if (typeof card.lastReviewedAtMs === 'number' && card.lastReviewedAtMs >= 0) {
+    payload.lastReviewedAtMs = Math.round(card.lastReviewedAtMs);
+  }
+
+  try {
+    await setDoc(doc(db, 'users', safeUid, 'flashcards', safeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function reviewCloudFlashcard(
+  ownerId: string,
+  cardId: string,
+  patch: {
+    intervalDays: number;
+    repetitions: number;
+    easeFactor: number;
+    nextReviewAtMs: number;
+    lastReviewedAtMs: number;
+  }
+): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(cardId);
+  const path = `users/${safeUid}/flashcards/${safeId}`;
+  try {
+    await updateDoc(doc(db, 'users', safeUid, 'flashcards', safeId), {
+      intervalDays: Math.max(0, Math.min(3650, Math.round(patch.intervalDays))),
+      repetitions: Math.max(0, Math.min(1000, Math.round(patch.repetitions))),
+      easeFactor: Math.max(1.3, Math.min(5.0, Number(patch.easeFactor))),
+      nextReviewAtMs: Math.max(0, Math.round(patch.nextReviewAtMs)),
+      lastReviewedAtMs: Math.max(0, Math.round(patch.lastReviewedAtMs)),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudFlashcard(ownerId: string, cardId: string): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(cardId);
+  const path = `users/${safeUid}/flashcards/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', safeUid, 'flashcards', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createCloudAssessment(
+  ownerId: string,
+  assessment: CourseAssessment
+): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(assessment.id);
+  const path = `users/${safeUid}/assessments/${safeId}`;
+  const payload: Record<string, unknown> = {
+    ownerId: safeUid,
+    courseCode: normalizeCourseCode(assessment.courseCode),
+    title: assessment.title.trim().slice(0, VAULT_LIMITS.ASSESSMENT_TITLE_MAX) || 'Assessment',
+    category: assessment.category,
+    weightPercent: Math.max(0.5, Math.min(100, Number(assessment.weightPercent || 10))),
+    completed: Boolean(assessment.completed),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof assessment.scorePercent === 'number' && Number.isFinite(assessment.scorePercent)) {
+    payload.scorePercent = Math.max(0, Math.min(100, Number(assessment.scorePercent)));
+  }
+  if (assessment.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(assessment.dueDate)) {
+    payload.dueDate = assessment.dueDate;
+  }
+
+  try {
+    await setDoc(doc(db, 'users', safeUid, 'assessments', safeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCloudAssessment(
+  ownerId: string,
+  assessment: CourseAssessment
+): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(assessment.id);
+  const path = `users/${safeUid}/assessments/${safeId}`;
+  const payload: Record<string, unknown> = {
+    courseCode: normalizeCourseCode(assessment.courseCode),
+    title: assessment.title.trim().slice(0, VAULT_LIMITS.ASSESSMENT_TITLE_MAX) || 'Assessment',
+    category: assessment.category,
+    weightPercent: Math.max(0.5, Math.min(100, Number(assessment.weightPercent || 10))),
+    completed: Boolean(assessment.completed),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof assessment.scorePercent === 'number' && Number.isFinite(assessment.scorePercent)) {
+    payload.scorePercent = Math.max(0, Math.min(100, Number(assessment.scorePercent)));
+  }
+  if (assessment.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(assessment.dueDate)) {
+    payload.dueDate = assessment.dueDate;
+  }
+  try {
+    await updateDoc(doc(db, 'users', safeUid, 'assessments', safeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudAssessment(ownerId: string, assessmentId: string): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeId = sanitizeId(assessmentId);
+  const path = `users/${safeUid}/assessments/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', safeUid, 'assessments', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function extractNoteViaApi(payload: {
   fileName: string;
   mimeType: string;
@@ -269,6 +705,48 @@ export async function generateQuantLabViaApi(payload: {
   return data;
 }
 
+export async function solveMathViaApi(payload: {
+  expressionText?: string;
+  imageBase64?: string;
+  mimeType?: string;
+}): Promise<MathSolverResponse> {
+  const response = await fetch('/api/solve-math', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json()) as MathSolverResponse & { error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || `Failed to solve math problem (${response.status}).`);
+  }
+  return data;
+}
+
+export async function generateStudyPlanViaApi(payload: {
+  examDate: string;
+  todayDate: string;
+  courseCode?: string;
+  hoursPerDay?: number;
+  notes: Array<{
+    id: string;
+    title: string;
+    courseCode: string;
+    mastered?: boolean;
+    topics?: string[];
+  }>;
+}): Promise<StudyPlanResponse> {
+  const response = await fetch('/api/study-plan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json()) as StudyPlanResponse & { error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || `Failed to build study plan (${response.status}).`);
+  }
+  return data;
+}
+
 export async function streamStudyChat(
   messages: ChatMessage[],
   attachments: ChatAttachment[],
@@ -291,7 +769,7 @@ export async function streamStudyChat(
         fileName: a.fileName,
         mimeType: a.mimeType,
         contentText: a.contentText,
-        base64Data: a.base64Data,
+        base64Data: a.contentText && a.contentText.trim() ? undefined : a.base64Data,
       })),
     }),
   });

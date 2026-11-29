@@ -106,8 +106,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'visibility', 'studyGroupId', 'courseCode', 'title', 'fileName', 'mimeType', 'fileSize',
-          'contentText', 'topics', 'mastered', 'masteredAtMs', 'lastQuizScore',
-          'lastQuizTotal', 'createdAt', 'updatedAt'
+          'contentText', 'personalNotes', 'topics', 'mastered', 'masteredAtMs', 'lastQuizScore',
+          'lastQuizTotal', 'storagePath', 'fileChunkCount', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == userId
@@ -120,13 +120,29 @@ service cloud.firestore {
         && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 150
         && data.fileSize is int && data.fileSize >= 0 && data.fileSize <= 104857600
         && data.contentText is string && data.contentText.size() <= 60000
+        && (!('personalNotes' in data) || (data.personalNotes is string && data.personalNotes.size() <= 20000))
         && isValidTopicsList(data.topics)
         && (!('mastered' in data) || data.mastered is bool)
         && (!('masteredAtMs' in data) || (data.masteredAtMs is int && data.masteredAtMs >= 0))
         && (!('lastQuizScore' in data) || (data.lastQuizScore is int && data.lastQuizScore >= 0 && data.lastQuizScore <= 20))
         && (!('lastQuizTotal' in data) || (data.lastQuizTotal is int && data.lastQuizTotal >= 1 && data.lastQuizTotal <= 20))
+        && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 500))
+        && (!('fileChunkCount' in data) || (data.fileChunkCount is int && data.fileChunkCount >= 0 && data.fileChunkCount <= 40))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidNoteFileChunk(data, userId, noteId) {
+      return data.keys().hasAll(['ownerId', 'noteId', 'index', 'data', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'noteId', 'index', 'data', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.noteId)
+        && data.noteId == noteId
+        && data.index is int && data.index >= 0 && data.index <= 39
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 524288
+        && data.createdAt is timestamp;
     }
 
     function isValidChatSession(data, userId) {
@@ -144,6 +160,103 @@ service cloud.firestore {
         && data.examCramMode is bool
         && isValidIdList(data.attachmentNoteIds)
         && isValidChatMessages(data.messages)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTimeSlot(val) {
+      return val is string && (val == 'morning' || val == 'afternoon' || val == 'evening' || val == 'anytime');
+    }
+
+    function isValidPriority(val) {
+      return val is string && (val == 'high' || val == 'medium' || val == 'low');
+    }
+
+    function isValidStudyTodoItem(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'visibility', 'title', 'scheduledDate', 'timeSlot',
+          'durationMinutes', 'priority', 'completed', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'visibility', 'studyGroupId', 'title', 'notes', 'courseCode',
+          'noteId', 'noteTitle', 'scheduledDate', 'timeSlot', 'startTime',
+          'durationMinutes', 'priority', 'completed', 'completedAtMs',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidVisibility(data.visibility)
+        && (!('studyGroupId' in data) || (data.studyGroupId is string && data.studyGroupId.size() <= 128))
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && (!('courseCode' in data) || (data.courseCode is string && data.courseCode.size() <= 32))
+        && (!('noteId' in data) || (data.noteId is string && data.noteId.size() <= 128))
+        && (!('noteTitle' in data) || (data.noteTitle is string && data.noteTitle.size() <= 160))
+        && data.scheduledDate is string && data.scheduledDate.size() == 10 && data.scheduledDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && isValidTimeSlot(data.timeSlot)
+        && (!('startTime' in data) || (data.startTime is string && data.startTime.size() <= 16))
+        && data.durationMinutes is int && data.durationMinutes >= 5 && data.durationMinutes <= 480
+        && isValidPriority(data.priority)
+        && data.completed is bool
+        && (!('completedAtMs' in data) || (data.completedAtMs is int && data.completedAtMs >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFlashcard(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'courseCode', 'front', 'back', 'intervalDays',
+          'repetitions', 'easeFactor', 'nextReviewAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'courseCode', 'noteId', 'noteTitle', 'front', 'back',
+          'intervalDays', 'repetitions', 'easeFactor', 'nextReviewAtMs',
+          'lastReviewedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.courseCode is string && data.courseCode.size() >= 1 && data.courseCode.size() <= 32
+        && (!('noteId' in data) || (data.noteId is string && data.noteId.size() <= 128))
+        && (!('noteTitle' in data) || (data.noteTitle is string && data.noteTitle.size() <= 160))
+        && data.front is string && data.front.size() >= 1 && data.front.size() <= 1000
+        && data.back is string && data.back.size() >= 1 && data.back.size() <= 4000
+        && data.intervalDays is int && data.intervalDays >= 0 && data.intervalDays <= 3650
+        && data.repetitions is int && data.repetitions >= 0 && data.repetitions <= 1000
+        && data.easeFactor is number && data.easeFactor >= 1.3 && data.easeFactor <= 5.0
+        && data.nextReviewAtMs is int && data.nextReviewAtMs >= 0
+        && (!('lastReviewedAtMs' in data) || (data.lastReviewedAtMs is int && data.lastReviewedAtMs >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAssessmentCategory(val) {
+      return val is string && (
+        val == 'assignment' || val == 'quiz' || val == 'midterm' ||
+        val == 'lab' || val == 'project' || val == 'final'
+      );
+    }
+
+    function isValidCourseAssessment(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'courseCode', 'title', 'category', 'weightPercent',
+          'completed', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'courseCode', 'title', 'category', 'weightPercent',
+          'scorePercent', 'completed', 'dueDate', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.courseCode is string && data.courseCode.size() >= 1 && data.courseCode.size() <= 32
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && isValidAssessmentCategory(data.category)
+        && data.weightPercent is number && data.weightPercent > 0 && data.weightPercent <= 100
+        && (!('scorePercent' in data) || (data.scorePercent is number && data.scorePercent >= 0 && data.scorePercent <= 100))
+        && data.completed is bool
+        && (!('dueDate' in data) || (data.dueDate is string && data.dueDate.size() == 10 && data.dueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -172,7 +285,7 @@ service cloud.firestore {
       // Subcollection: /users/{userId}/courses/{courseId}
       // -----------------------------------------------------------------------
       match /courses/{courseId} {
-        allow get: if isValidId(userId) && isValidId(courseId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(courseId) && isOwnerUid(userId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
         allow create: if isValidId(userId) && isValidId(courseId)
           && isOwnerUid(userId)
@@ -195,7 +308,7 @@ service cloud.firestore {
       // Subcollection: /users/{userId}/notes/{noteId}
       // -----------------------------------------------------------------------
       match /notes/{noteId} {
-        allow get: if isValidId(userId) && isValidId(noteId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(noteId) && isOwnerUid(userId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
         allow create: if isValidId(userId) && isValidId(noteId)
           && isOwnerUid(userId)
@@ -212,7 +325,10 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'courseCode', 'title', 'contentText', 'topics', 'visibility', 'studyGroupId', 'updatedAt'
+              'courseCode', 'title', 'contentText', 'personalNotes', 'topics', 'visibility', 'studyGroupId', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'storagePath', 'fileChunkCount', 'updatedAt'
             ]) ||
             (
               incoming().mastered == true &&
@@ -222,13 +338,28 @@ service cloud.firestore {
             )
           );
         allow delete: if isValidId(userId) && isValidId(noteId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+
+        // ---------------------------------------------------------------------
+        // Subcollection: /users/{userId}/notes/{noteId}/chunks/{chunkId}
+        // ---------------------------------------------------------------------
+        match /chunks/{chunkId} {
+          allow get: if isValidId(userId) && isValidId(noteId) && isValidId(chunkId) && isOwnerUid(userId) && (resource == null || existing().ownerId == request.auth.uid);
+          allow list: if isValidId(userId) && isValidId(noteId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
+          allow create: if isValidId(userId) && isValidId(noteId) && isValidId(chunkId)
+            && isOwnerUid(userId)
+            && isValidNoteFileChunk(incoming(), userId, noteId)
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/notes/$(noteId));
+          allow update: if false;
+          allow delete: if isValidId(userId) && isValidId(noteId) && isValidId(chunkId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+        }
       }
 
       // -----------------------------------------------------------------------
       // Subcollection: /users/{userId}/chats/{chatId}
       // -----------------------------------------------------------------------
       match /chats/{chatId} {
-        allow get: if isValidId(userId) && isValidId(chatId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(chatId) && isOwnerUid(userId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
         allow create: if isValidId(userId) && isValidId(chatId)
           && isOwnerUid(userId)
@@ -247,6 +378,93 @@ service cloud.firestore {
             'title', 'examCramMode', 'attachmentNoteIds', 'messages', 'visibility', 'updatedAt'
           ]);
         allow delete: if isValidId(userId) && isValidId(chatId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/todos/{todoId}
+      // -----------------------------------------------------------------------
+      match /todos/{todoId} {
+        allow get: if isValidId(userId) && isValidId(todoId) && isOwnerUid(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(todoId)
+          && isOwnerUid(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidStudyTodoItem(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(todoId)
+          && isOwnerUid(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidStudyTodoItem(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'completed', 'completedAtMs', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'notes', 'courseCode', 'noteId', 'noteTitle',
+              'scheduledDate', 'timeSlot', 'startTime', 'durationMinutes',
+              'priority', 'completed', 'completedAtMs', 'visibility', 'studyGroupId', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId) && isValidId(todoId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/flashcards/{cardId}
+      // -----------------------------------------------------------------------
+      match /flashcards/{cardId} {
+        allow get: if isValidId(userId) && isValidId(cardId) && isOwnerUid(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(cardId)
+          && isOwnerUid(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidFlashcard(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(cardId)
+          && isOwnerUid(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidFlashcard(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'intervalDays', 'repetitions', 'easeFactor', 'nextReviewAtMs', 'lastReviewedAtMs', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'courseCode', 'noteId', 'noteTitle', 'front', 'back', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId) && isValidId(cardId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/assessments/{assessmentId}
+      // -----------------------------------------------------------------------
+      match /assessments/{assessmentId} {
+        allow get: if isValidId(userId) && isValidId(assessmentId) && isOwnerUid(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(assessmentId)
+          && isOwnerUid(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidCourseAssessment(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(assessmentId)
+          && isOwnerUid(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidCourseAssessment(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'courseCode', 'title', 'category', 'weightPercent', 'scorePercent', 'completed', 'dueDate', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(assessmentId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
       }
     }
   }

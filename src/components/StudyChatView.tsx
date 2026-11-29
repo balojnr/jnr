@@ -3,11 +3,15 @@ import {
   AtSign,
   BookOpen,
   Check,
+  Cloud,
+  Copy,
+  FilePlus2,
   FileText,
   GraduationCap,
   History,
   Layers,
   Loader2,
+  MessageSquareText,
   Paperclip,
   RotateCcw,
   Search,
@@ -48,6 +52,15 @@ interface StudyChatViewProps {
   onSelectChatSession: (session: ChatSession) => void;
   onDeleteChatSession: (chatId: string) => void;
   onNewChatSession: () => void;
+  draftPrompt?: string | null;
+  onConsumeDraftPrompt?: () => void;
+  isCloudConnected?: boolean;
+  onSaveResponseAsNote?: (assistantText: string, attachments: ChatAttachment[]) => Promise<void> | void;
+  onCreateFlashcardFromResponse?: (
+    questionText: string,
+    answerText: string,
+    attachments: ChatAttachment[]
+  ) => Promise<void> | void;
 }
 
 const SINGLE_NOTE_CHIPS = [
@@ -76,6 +89,11 @@ export function StudyChatView({
   onSelectChatSession,
   onDeleteChatSession,
   onNewChatSession,
+  draftPrompt,
+  onConsumeDraftPrompt,
+  isCloudConnected = false,
+  onSaveResponseAsNote,
+  onCreateFlashcardFromResponse,
 }: StudyChatViewProps) {
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
@@ -84,12 +102,30 @@ export function StudyChatView({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [savedNoteMsgId, setSavedNoteMsgId] = useState<string | null>(null);
+  const [savedCardMsgId, setSavedCardMsgId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollBottomRef = useRef<HTMLDivElement | null>(null);
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const historyRef = useRef<HTMLDivElement | null>(null);
+
+  const lastSentDraftRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const trimmed = draftPrompt?.trim();
+    if (!trimmed) {
+      lastSentDraftRef.current = null;
+      return;
+    }
+    if (lastSentDraftRef.current !== trimmed) {
+      lastSentDraftRef.current = trimmed;
+      onConsumeDraftPrompt?.();
+      void sendMessage(trimmed);
+    }
+  }, [draftPrompt, onConsumeDraftPrompt]);
 
   useEffect(() => {
     scrollBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -239,8 +275,52 @@ export function StudyChatView({
     }
   };
 
+  const handleCopyMessage = async (msgId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      textarea.remove();
+    }
+    setCopiedMsgId(msgId);
+    window.setTimeout(() => {
+      setCopiedMsgId((prev) => (prev === msgId ? null : prev));
+    }, 2000);
+  };
+
+  const handleSaveNote = async (msgId: string, text: string) => {
+    if (!onSaveResponseAsNote) return;
+    await onSaveResponseAsNote(text, attachedNotes);
+    setSavedNoteMsgId(msgId);
+    window.setTimeout(() => {
+      setSavedNoteMsgId((prev) => (prev === msgId ? null : prev));
+    }, 2500);
+  };
+
+  const handleMakeFlashcard = async (msgIdx: number, msgId: string, answerText: string) => {
+    if (!onCreateFlashcardFromResponse) return;
+    let promptText = '';
+    for (let i = msgIdx - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'user') {
+        promptText = messages[i].text;
+        break;
+      }
+    }
+    await onCreateFlashcardFromResponse(promptText, answerText, attachedNotes);
+    setSavedCardMsgId(msgId);
+    window.setTimeout(() => {
+      setSavedCardMsgId((prev) => (prev === msgId ? null : prev));
+    }, 2500);
+  };
+
   return (
-    <div className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-4 sm:py-6 flex flex-col h-[calc(100vh-4rem)]">
+    <div className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-4 sm:py-6 flex flex-col h-[calc(100dvh-7rem)] md:h-[calc(100vh-4rem)]">
       {/* Chat Sub-Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -260,23 +340,33 @@ export function StudyChatView({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {chatSessions.length > 0 && (
-            <div className="relative" ref={historyRef}>
-              <button
-                type="button"
-                onClick={() => setHistoryOpen((o) => !o)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <History className="w-3.5 h-3.5" />
-                <span>History ({chatSessions.length})</span>
-              </button>
+          <div className="relative" ref={historyRef}>
+            <button
+              type="button"
+              onClick={() => setHistoryOpen((o) => !o)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>History ({chatSessions.length})</span>
+            </button>
 
-              {historyOpen && (
-                <div className="absolute right-0 top-full mt-2 w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden z-30">
-                  <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    Your Private Chat History
+            {historyOpen && (
+              <div className="absolute right-0 top-full mt-2 w-80 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden z-30">
+                <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  <span>Your Saved AI Conversations</span>
+                  {isCloudConnected && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                      <Cloud className="w-3 h-3" />
+                      <span>Synced</span>
+                    </span>
+                  )}
+                </div>
+                {chatSessions.length === 0 ? (
+                  <div className="p-4 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    No saved AI conversations in this account yet. Start a chat below and it will appear here and across your signed-in devices.
                   </div>
-                  <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+                ) : (
+                  <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
                     {chatSessions.map((session) => (
                       <div
                         key={session.id}
@@ -313,10 +403,10 @@ export function StudyChatView({
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
@@ -353,7 +443,55 @@ export function StudyChatView({
       {/* Scrollable Message Thread */}
       <div className="flex-1 min-h-0 overflow-y-auto py-5 space-y-5">
         {messages.length === 0 ? (
-          <div className="max-w-2xl mx-auto py-6 sm:py-10 px-4 text-center space-y-6">
+          <div className="max-w-2xl mx-auto py-4 sm:py-8 px-4 text-center space-y-5">
+            {chatSessions.length > 0 && (
+              <div className="p-4 rounded-xl border border-blue-200 dark:border-blue-900/50 bg-blue-50/40 dark:bg-blue-950/20 text-left space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    <History className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Previous Conversations ({chatSessions.length})</span>
+                  </span>
+                  {isCloudConnected && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                      <Cloud className="w-3 h-3" />
+                      <span>Synced across devices</span>
+                    </span>
+                  )}
+                </div>
+                <div className="grid sm:grid-cols-2 gap-2">
+                  {chatSessions.slice(0, 4).map((session) => {
+                    const lastMsg = session.messages[session.messages.length - 1];
+                    const preview = lastMsg?.text
+                      ? lastMsg.text.replace(/^#+\s*/gm, '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim()
+                      : '';
+                    return (
+                      <button
+                        key={session.id}
+                        type="button"
+                        onClick={() => onSelectChatSession(session)}
+                        className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-blue-500/60 text-left transition-colors cursor-pointer flex items-start gap-2.5"
+                      >
+                        <MessageSquareText className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {session.title}
+                          </p>
+                          {preview && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {preview}
+                            </p>
+                          )}
+                          <p className="text-[11px] font-mono tabular-nums text-slate-400 mt-1">
+                            {session.messages.length} msgs · {formatDateMs(session.updatedAtMs)}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="mx-auto w-12 h-12 rounded-xl bg-blue-600/10 border border-blue-600/20 flex items-center justify-center">
               <GraduationCap className="w-6 h-6 text-blue-600 dark:text-blue-400" />
             </div>
@@ -458,7 +596,7 @@ export function StudyChatView({
                     </div>
                   </div>
                 ) : (
-                  <div className="max-w-full sm:max-w-[88%] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl rounded-bl-sm px-5 py-4">
+                  <div className="max-w-full sm:max-w-[88%] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl rounded-bl-sm px-5 py-4 space-y-3">
                     {msg.text ? (
                       <MarkdownRenderer content={msg.text} />
                     ) : (
@@ -469,6 +607,68 @@ export function StudyChatView({
                     )}
                     {isLastStreaming && msg.text && (
                       <span className="inline-block w-1.5 h-4 ml-1 bg-blue-500 animate-pulse align-middle" />
+                    )}
+
+                    {!isLastStreaming && msg.text.trim().length > 0 && (
+                      <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyMessage(msg.id, msg.text)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                        >
+                          {copiedMsgId === msg.id ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-500" />
+                              <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+
+                        {onSaveResponseAsNote && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveNote(msg.id, msg.text)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          >
+                            {savedNoteMsgId === msg.id ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-500" />
+                                <span className="text-emerald-600 dark:text-emerald-400">Saved to Vault</span>
+                              </>
+                            ) : (
+                              <>
+                                <FilePlus2 className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                                <span>Save as Note</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        {onCreateFlashcardFromResponse && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMakeFlashcard(idx, msg.id, msg.text)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          >
+                            {savedCardMsgId === msg.id ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-500" />
+                                <span className="text-emerald-600 dark:text-emerald-400">Card Added</span>
+                              </>
+                            ) : (
+                              <>
+                                <Layers className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                                <span>Make Flashcard</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
