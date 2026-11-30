@@ -56,31 +56,26 @@ export async function ensureUserProfile(user: User): Promise<void> {
   const photoURL = (user.photoURL || '').slice(0, VAULT_LIMITS.PHOTO_URL_MAX);
 
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        uid: user.uid,
-        email,
-        displayName,
-        photoURL,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const existing = snap.data();
-      if (
-        existing.email !== email ||
-        existing.displayName !== displayName ||
-        (existing.photoURL || '') !== photoURL
-      ) {
-        await updateDoc(ref, {
-          email,
-          displayName,
-          photoURL,
-          updatedAt: serverTimestamp(),
-        });
-      }
+    let exists = false;
+    try {
+      const snap = await getDoc(ref);
+      exists = snap.exists();
+    } catch {
+      exists = false;
     }
+
+    const payload: Record<string, unknown> = {
+      uid: user.uid,
+      email,
+      displayName,
+      photoURL,
+      updatedAt: serverTimestamp(),
+    };
+    if (!exists) {
+      payload.createdAt = serverTimestamp();
+    }
+
+    await setDoc(ref, payload, { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -217,7 +212,8 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
 export async function uploadCloudNoteFile(
   ownerId: string,
   note: LectureNote,
-  file: Blob
+  file: Blob,
+  onProgress?: (pct: number) => void
 ): Promise<'chunks' | 'storage' | 'failed'> {
   const safeUid = sanitizeId(ownerId);
   const safeId = sanitizeId(note.id);
@@ -227,11 +223,14 @@ export async function uploadCloudNoteFile(
   // 1. Primary path for files up to ~12 MB: fast parallel Firestore binary chunks so
   // files open immediately on any device without waiting on Storage timeouts.
   try {
+    onProgress?.(10);
     const base64 = await blobToBase64(file);
     if (base64) {
       const totalChunks = Math.ceil(base64.length / FILE_CHUNK_CHAR_SIZE);
       if (totalChunks <= MAX_FILE_CHUNKS) {
+        onProgress?.(20);
         const indices = Array.from({ length: totalChunks }, (_, idx) => idx);
+        let uploadedChunks = 0;
         for (let b = 0; b < indices.length; b += 4) {
           const batch = indices.slice(b, b + 4);
           await Promise.all(
@@ -247,12 +246,16 @@ export async function uploadCloudNoteFile(
               });
             })
           );
+          uploadedChunks += batch.length;
+          const pct = Math.min(95, 20 + Math.round((uploadedChunks / totalChunks) * 75));
+          onProgress?.(pct);
         }
 
         await updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
           fileChunkCount: totalChunks,
           updatedAt: serverTimestamp(),
         });
+        onProgress?.(100);
         return 'chunks';
       }
     }
@@ -262,6 +265,7 @@ export async function uploadCloudNoteFile(
 
   // 2. Fallback for oversized files (>12 MB): Firebase Storage
   try {
+    onProgress?.(50);
     const fileRef = storageRef(storage, objectPath);
     await Promise.race([
       uploadBytes(fileRef, file, {
@@ -276,6 +280,7 @@ export async function uploadCloudNoteFile(
       storagePath: objectPath.slice(0, 500),
       updatedAt: serverTimestamp(),
     });
+    onProgress?.(100);
     return 'storage';
   } catch (error) {
     console.warn('Cloud file sync warning:', error);
@@ -788,32 +793,93 @@ export async function generateStudyPlanViaApi(payload: {
   );
 }
 
+export interface ChatSessionCache {
+  sessionId: string;
+  cachedSignatures: Map<string, string>;
+}
+
+function getAttachmentSignature(a: ChatAttachment): string {
+  return `${a.id}:${a.fileName}:${a.fileSize}:${a.contentText?.length || 0}:${a.base64Data?.length || 0}`;
+}
+
 export async function streamStudyChat(
   messages: ChatMessage[],
   attachments: ChatAttachment[],
   onDelta: (chunk: string) => void,
   signal?: AbortSignal,
   onStatus?: (status: string) => void,
-  examCramMode?: boolean
+  examCramMode?: boolean,
+  sessionCache?: ChatSessionCache
 ): Promise<void> {
-  const response = await fetch('/api/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal,
-    body: JSON.stringify({
-      examCramMode: Boolean(examCramMode),
-      messages: messages.map((m) => ({ role: m.role, text: m.text })),
-      attachments: attachments.map((a) => ({
-        id: a.id,
-        title: a.title,
-        courseCode: a.courseCode,
-        fileName: a.fileName,
-        mimeType: a.mimeType,
-        contentText: a.contentText,
-        base64Data: a.contentText && a.contentText.trim() ? undefined : a.base64Data,
-      })),
-    }),
-  });
+  const sigById = new Map<string, string>();
+  for (const att of attachments) {
+    sigById.set(att.id, getAttachmentSignature(att));
+  }
+
+  const executeChatRequest = async (allowCached: boolean): Promise<globalThis.Response> => {
+    return fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        sessionId: sessionCache?.sessionId,
+        examCramMode: Boolean(examCramMode),
+        messages: messages.map((m) => ({ role: m.role, text: m.text })),
+        attachments: attachments.map((a) => {
+          const sig = sigById.get(a.id) || getAttachmentSignature(a);
+          const isCachedHit =
+            allowCached &&
+            Boolean(sessionCache) &&
+            sessionCache?.cachedSignatures.get(a.id) === sig;
+
+          if (isCachedHit) {
+            return {
+              id: a.id,
+              title: a.title,
+              courseCode: a.courseCode,
+              fileName: a.fileName,
+              mimeType: a.mimeType,
+              cached: true,
+              signature: sig,
+            };
+          }
+
+          const useInlinePayload = Boolean(a.base64Data && a.base64Data.trim());
+          return {
+            id: a.id,
+            title: a.title,
+            courseCode: a.courseCode,
+            fileName: a.fileName,
+            mimeType: a.mimeType,
+            signature: sig,
+            contentText: useInlinePayload ? undefined : a.contentText,
+            base64Data: useInlinePayload ? a.base64Data : undefined,
+          };
+        }),
+      }),
+    });
+  };
+
+  let response = await executeChatRequest(true);
+
+  if (response.status === 409 && sessionCache) {
+    try {
+      const errData = (await response.json()) as { code?: string; missingIds?: string[] };
+      if (errData.code === 'CONTEXT_CACHE_MISS') {
+        if (Array.isArray(errData.missingIds) && errData.missingIds.length > 0) {
+          for (const missingId of errData.missingIds) {
+            sessionCache.cachedSignatures.delete(missingId);
+          }
+        } else {
+          sessionCache.cachedSignatures.clear();
+        }
+        response = await executeChatRequest(false);
+      }
+    } catch {
+      sessionCache.cachedSignatures.clear();
+      response = await executeChatRequest(false);
+    }
+  }
 
   if (!response.ok) {
     let message =
@@ -855,11 +921,20 @@ export async function streamStudyChat(
         const parsed = JSON.parse(jsonStr) as {
           text?: string;
           status?: string;
+          cachedAttachmentIds?: string[];
           done?: boolean;
           error?: string;
         };
         if (parsed.error) {
           throw new Error(parsed.error);
+        }
+        if (Array.isArray(parsed.cachedAttachmentIds) && sessionCache) {
+          for (const id of parsed.cachedAttachmentIds) {
+            const sig = sigById.get(id);
+            if (sig) {
+              sessionCache.cachedSignatures.set(id, sig);
+            }
+          }
         }
         if (parsed.status) {
           onStatus?.(parsed.status);

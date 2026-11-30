@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDropzone, type FileRejection } from 'react-dropzone';
-import { FileText, Loader2, Upload, X } from 'lucide-react';
+import { FileText, Loader2, MessageSquareText, Upload, X } from 'lucide-react';
 import { extractNoteViaApi } from '../lib/vaultService';
 import {
   formatBytes,
+  inferMimeType,
   normalizeCourseCode,
   VAULT_LIMITS,
   type CourseFolder,
+  type LectureNote,
 } from '../types/vault';
 
 interface UploadNoteModalProps {
@@ -22,10 +24,24 @@ interface UploadNoteModalProps {
     title: string;
     topics: string[];
     contentText: string;
-  }) => Promise<void>;
+    onProgress?: (pct: number) => void;
+  }) => Promise<LectureNote>;
+  onSendNotesToChat?: (notes: LectureNote[]) => void;
 }
 
 const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log']);
+const ALLOWED_EXTENSIONS = new Set([
+  'pdf',
+  'docx',
+  'txt',
+  'md',
+  'markdown',
+  'csv',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+]);
 
 function isPlainTextFile(file: File): boolean {
   if (file.type.startsWith('text/') || file.type === 'application/json') return true;
@@ -54,13 +70,15 @@ export function UploadNoteModal({
   onConnectCloud,
   onClose,
   onPublish,
+  onSendNotesToChat,
 }: UploadNoteModalProps) {
   const [mode, setMode] = useState<'upload' | 'write'>('upload');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [writtenBody, setWrittenBody] = useState('');
   const [courseCode, setCourseCode] = useState(defaultCourseCode || courses[0]?.code || '');
   const [title, setTitle] = useState('');
   const [publishing, setPublishing] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [statusText, setStatusText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
@@ -70,10 +88,11 @@ export function UploadNoteModal({
       setMode('upload');
       setCourseCode(defaultCourseCode || courses[0]?.code || '');
       setTitle('');
-      setSelectedFile(null);
+      setSelectedFiles([]);
       setWrittenBody('');
       setError(null);
       setStatusText('');
+      setUploadProgress(0);
     }
     wasOpenRef.current = open;
   }, [open, defaultCourseCode, courses]);
@@ -87,20 +106,52 @@ export function UploadNoteModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, publishing, onClose]);
 
-  const onDrop = useCallback((accepted: File[], rejections: FileRejection[]) => {
-    setError(null);
-    if (rejections.length > 0) {
-      setError(rejections[0].errors[0]?.message || 'Unsupported file type or file exceeds 20 MB.');
-      return;
-    }
-    if (accepted.length > 0) {
-      setSelectedFile(accepted[0]);
-    }
+  const appendValidFiles = useCallback((incoming: File[]) => {
+    setSelectedFiles((prev) => {
+      const next = [...prev];
+      const seen = new Set(prev.map((f) => `${f.name}::${f.size}`));
+      for (const file of incoming) {
+        const key = `${file.name}::${file.size}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          next.push(file);
+        }
+      }
+      return next.slice(0, 12);
+    });
   }, []);
+
+  const onDrop = useCallback(
+    (accepted: File[], rejections: FileRejection[]) => {
+      setError(null);
+      const rescued: File[] = [];
+      let rejectedMsg: string | null = null;
+
+      for (const rej of rejections) {
+        const candidate = rej.file;
+        const ext = candidate.name.split('.').pop()?.toLowerCase() || '';
+        if (ALLOWED_EXTENSIONS.has(ext) && candidate.size <= VAULT_LIMITS.MAX_FILE_BYTES) {
+          rescued.push(candidate);
+        } else if (!rejectedMsg) {
+          rejectedMsg =
+            rej.errors[0]?.message || 'Unsupported file type or file exceeds 20 MB.';
+        }
+      }
+
+      const combined = [...accepted, ...rescued];
+      if (combined.length > 0) {
+        appendValidFiles(combined);
+      }
+      if (rejectedMsg) {
+        setError(rejectedMsg);
+      }
+    },
+    [appendValidFiles]
+  );
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
-    multiple: false,
+    multiple: true,
     maxSize: VAULT_LIMITS.MAX_FILE_BYTES,
     accept: {
       'application/pdf': ['.pdf'],
@@ -115,8 +166,11 @@ export function UploadNoteModal({
 
   if (!open) return null;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const removeFileAt = (idx: number) => {
+    setSelectedFiles((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const runPublish = async (sendToChatAfter: boolean) => {
     const cleanCode = normalizeCourseCode(courseCode);
     if (!cleanCode) {
       setError('Please enter or select a course code.');
@@ -131,105 +185,160 @@ export function UploadNoteModal({
         return;
       }
       const finalTitle = cleanTitle || cleanBody.split('\n')[0].slice(0, 80) || 'Class Note';
-      const safeFileSlug = finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) || 'note';
+      const safeFileSlug =
+        finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) || 'note';
       const file = new File([cleanBody || finalTitle], `${safeFileSlug}.md`, {
         type: 'text/markdown',
       });
       setPublishing(true);
+      setUploadProgress(25);
       setError(null);
       try {
-        setStatusText(isCloudConnected ? 'Saving & syncing to your devices...' : 'Saving to Library...');
-        await onPublish({
+        setStatusText(
+          isCloudConnected ? 'Saving & syncing to your devices...' : 'Saving to Library...'
+        );
+        const savedNote = await onPublish({
           file,
           courseCode: cleanCode,
           title: finalTitle,
           topics: [],
           contentText: cleanBody,
+          onProgress: (pct) => setUploadProgress(Math.max(25, pct)),
         });
+        setUploadProgress(100);
         onClose();
+        if (sendToChatAfter && savedNote) {
+          onSendNotesToChat?.([savedNote]);
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to save note.');
       } finally {
         setPublishing(false);
         setStatusText('');
+        setUploadProgress(0);
       }
       return;
     }
 
-    if (!selectedFile) {
-      setError('Please choose a lecture file to upload.');
+    if (selectedFiles.length === 0) {
+      setError('Please choose at least one lecture file to upload.');
       return;
     }
 
-    if (selectedFile.size === 0) {
-      setError('The selected file is empty (0 bytes). Please choose a valid lecture file.');
+    const emptyFile = selectedFiles.find((f) => f.size === 0);
+    if (emptyFile) {
+      setError(`"${emptyFile.name}" is empty (0 bytes). Please remove it or choose a valid file.`);
       return;
     }
 
     setPublishing(true);
+    setUploadProgress(4);
     setError(null);
 
+    const savedNotes: LectureNote[] = [];
+
     try {
-      setStatusText('Reading lecture file...');
-      let contentText: string | undefined;
-      let base64Data: string | undefined;
+      const total = selectedFiles.length;
+      for (let i = 0; i < total; i++) {
+        const file = selectedFiles[i];
+        const fileSliceStart = Math.round((i / total) * 100);
+        const fileSliceSpan = 100 / total;
+        const setFileStageProgress = (localPct: number) => {
+          const overall = Math.min(
+            99,
+            Math.round(fileSliceStart + (localPct / 100) * fileSliceSpan)
+          );
+          setUploadProgress((prev) => Math.max(prev, overall));
+        };
 
-      if (isPlainTextFile(selectedFile)) {
-        contentText = await selectedFile.text();
-        if (!contentText.trim()) {
-          throw new Error('This text file contains no readable text.');
+        const prefix = total > 1 ? `(${i + 1}/${total}) ` : '';
+        setStatusText(`${prefix}Reading ${file.name}...`);
+        setFileStageProgress(12);
+
+        let contentText: string | undefined;
+        let base64Data: string | undefined;
+
+        if (isPlainTextFile(file)) {
+          contentText = await file.text();
+          if (!contentText.trim()) {
+            throw new Error(`"${file.name}" contains no readable text.`);
+          }
+        } else {
+          base64Data = await readFileAsBase64(file);
         }
-      } else {
-        base64Data = await readFileAsBase64(selectedFile);
-      }
 
-      setStatusText('Indexing readable text & topics...');
-      const slowTimer = window.setTimeout(() => {
-        setStatusText('Finishing text extraction...');
-      }, 1500);
+        setFileStageProgress(30);
+        setStatusText(`${prefix}Extracting text & topics...`);
 
-      let extractedTitle =
-        title.trim() || selectedFile.name.replace(/\.[^/.]+$/, '') || 'Lecture Note';
-      let extractedTopics: string[] = [];
-      let extractedBody = contentText || '';
+        const customSingleTitle = total === 1 ? title.trim() : '';
+        let extractedTitle =
+          customSingleTitle || file.name.replace(/\.[^/.]+$/, '') || 'Lecture Note';
+        let extractedTopics: string[] = [];
+        let extractedBody = contentText || '';
+        const resolvedMime = inferMimeType(file.name, file.type);
 
-      try {
-        const extracted = await extractNoteViaApi({
-          fileName: selectedFile.name,
-          mimeType: selectedFile.type || 'application/octet-stream',
-          title: title.trim() || undefined,
-          contentText,
-          base64Data,
+        try {
+          const extracted = await extractNoteViaApi({
+            fileName: file.name,
+            mimeType: resolvedMime,
+            title: customSingleTitle || undefined,
+            contentText,
+            base64Data,
+          });
+          extractedTitle = customSingleTitle || extracted.title || extractedTitle;
+          extractedTopics = extracted.topics || [];
+          extractedBody = extracted.contentText || contentText || '';
+        } catch {
+          if (!extractedBody.trim()) {
+            extractedBody = `Original file "${file.name}" saved in your private Vault. Open Original File to view it, or ask AI Study Chat to analyze it directly.`;
+          }
+        }
+
+        setFileStageProgress(58);
+        setStatusText(
+          isCloudConnected
+            ? `${prefix}Syncing across your devices...`
+            : `${prefix}Saving to Library...`
+        );
+
+        const saved = await onPublish({
+          file,
+          courseCode: cleanCode,
+          title: extractedTitle,
+          topics: extractedTopics,
+          contentText: extractedBody,
+          onProgress: (cloudPct) => {
+            setFileStageProgress(58 + Math.round((cloudPct / 100) * 40));
+          },
         });
-        extractedTitle = title.trim() || extracted.title || extractedTitle;
-        extractedTopics = extracted.topics || [];
-        extractedBody = extracted.contentText || contentText || '';
-      } catch (apiErr) {
-        // Plain-text files already have full text locally; save gracefully if AI metadata service is busy
-        if (!contentText || !contentText.trim()) {
-          throw apiErr;
-        }
-      } finally {
-        window.clearTimeout(slowTimer);
+        savedNotes.push(saved);
+        setFileStageProgress(100);
       }
 
-      setStatusText(isCloudConnected ? 'Syncing file across your devices...' : 'Saving to Library...');
-      await onPublish({
-        file: selectedFile,
-        courseCode: cleanCode,
-        title: extractedTitle,
-        topics: extractedTopics,
-        contentText: extractedBody,
-      });
-
+      setUploadProgress(100);
       onClose();
+      if (sendToChatAfter && savedNotes.length > 0) {
+        onSendNotesToChat?.(savedNotes);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to upload lecture note.');
     } finally {
       setPublishing(false);
       setStatusText('');
+      setUploadProgress(0);
     }
   };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runPublish(false);
+  };
+
+  const canSubmit =
+    !publishing &&
+    (mode === 'upload'
+      ? selectedFiles.length > 0
+      : Boolean(writtenBody.trim() || title.trim()));
 
   return (
     <div
@@ -254,11 +363,11 @@ export function UploadNoteModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-5">
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[85vh] overflow-y-auto">
           {!isCloudConnected && onConnectCloud && (
             <div className="px-3.5 py-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-900/60 flex items-center justify-between gap-3">
               <span className="text-xs text-blue-900 dark:text-blue-200">
-                Sign in with Google first if you also want this note on your phone.
+                Sign in first if you also want this note synced to your phone and laptop.
               </span>
               <button
                 type="button"
@@ -281,7 +390,7 @@ export function UploadNoteModal({
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              Upload File (PDF / DOCX / Photo)
+              Upload Files (PDF / DOCX / Photo)
             </button>
             <button
               type="button"
@@ -298,36 +407,60 @@ export function UploadNoteModal({
           </div>
 
           {mode === 'upload' ? (
-            <div
-              {...getRootProps()}
-              className={`border border-dashed rounded-xl p-7 text-center transition-colors cursor-pointer ${
-                isDragActive
-                  ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/30'
-                  : 'border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-400 dark:hover:border-slate-600'
-              }`}
-            >
-              <input {...getInputProps()} disabled={publishing} />
-              <div className="mx-auto w-10 h-10 rounded-lg bg-blue-600/10 border border-blue-600/20 flex items-center justify-center mb-3">
-                <Upload className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-              </div>
-              {selectedFile ? (
-                <div>
-                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100 flex items-center justify-center gap-2">
-                    <FileText className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                    <span className="truncate max-w-xs">{selectedFile.name}</span>
-                  </p>
-                  <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1">
-                    {formatBytes(selectedFile.size)} · Click or drop to replace
-                  </p>
+            <div className="space-y-2.5">
+              <div
+                {...getRootProps()}
+                className={`border border-dashed rounded-xl p-6 text-center transition-colors cursor-pointer ${
+                  isDragActive
+                    ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/30'
+                    : 'border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-400 dark:hover:border-slate-600'
+                }`}
+              >
+                <input {...getInputProps()} disabled={publishing} />
+                <div className="mx-auto w-10 h-10 rounded-lg bg-blue-600/10 border border-blue-600/20 flex items-center justify-center mb-2.5">
+                  <Upload className="w-5 h-5 text-blue-600 dark:text-blue-400" />
                 </div>
-              ) : (
-                <div>
-                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    {isDragActive ? 'Drop lecture note here' : 'Drop PDF, Word doc, text, or board photo'}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Supports PDF, DOCX, TXT, MD, PNG, JPG up to 20 MB
-                  </p>
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  {isDragActive
+                    ? 'Drop lecture files here'
+                    : selectedFiles.length > 0
+                    ? 'Drop more files or click to add'
+                    : 'Drop PDF, Word doc, text, or board photos'}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Supports multi-file upload: PDF, DOCX, TXT, MD, PNG, JPG up to 20 MB each
+                </p>
+              </div>
+
+              {selectedFiles.length > 0 && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800/80 max-h-36 overflow-y-auto">
+                  {selectedFiles.map((file, idx) => (
+                    <div
+                      key={`${file.name}-${file.size}-${idx}`}
+                      className="px-3 py-2 flex items-center justify-between gap-2 text-xs bg-slate-50/60 dark:bg-slate-950/40"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                        <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                          {file.name}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          {formatBytes(file.size)}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={publishing}
+                          onClick={() => removeFileAt(idx)}
+                          aria-label={`Remove ${file.name}`}
+                          className="p-0.5 text-slate-400 hover:text-red-500 cursor-pointer disabled:opacity-40"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -390,24 +523,43 @@ export function UploadNoteModal({
             )}
           </div>
 
-          <div>
-            <label
-              htmlFor="note-title-field"
-              className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
-            >
-              Title (optional — auto-detected if left blank)
-            </label>
-            <input
-              id="note-title-field"
-              type="text"
-              maxLength={VAULT_LIMITS.TITLE_MAX}
-              value={title}
-              disabled={publishing}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g., Week 5: Discounted Cash Flow"
-              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
-            />
-          </div>
+          {selectedFiles.length <= 1 && (
+            <div>
+              <label
+                htmlFor="note-title-field"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Title (optional — auto-detected if left blank)
+              </label>
+              <input
+                id="note-title-field"
+                type="text"
+                maxLength={VAULT_LIMITS.TITLE_MAX}
+                value={title}
+                disabled={publishing}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g., Week 5: Discounted Cash Flow"
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+              />
+            </div>
+          )}
+
+          {publishing && (
+            <div className="space-y-1.5 pt-1" role="progressbar" aria-valuenow={uploadProgress} aria-valuemin={0} aria-valuemax={100}>
+              <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                <span className="truncate pr-2">{statusText || 'Uploading...'}</span>
+                <span className="font-mono tabular-nums font-semibold shrink-0">
+                  {uploadProgress}%
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-blue-600 transition-all duration-200 rounded-full"
+                  style={{ width: `${Math.max(4, uploadProgress)}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {error && (
             <div
@@ -418,29 +570,42 @@ export function UploadNoteModal({
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800">
-            <span className="text-xs text-slate-500 dark:text-slate-400 truncate pr-2">
-              {publishing ? statusText : 'Saved privately to your personal Vault'}
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              disabled={publishing}
+              onClick={onClose}
+              className="px-3.5 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+            >
+              Cancel
+            </button>
+
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={publishing}
-                onClick={onClose}
-                className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
-              >
-                Cancel
-              </button>
+              {onSendNotesToChat && (
+                <button
+                  type="button"
+                  disabled={!canSubmit}
+                  onClick={() => void runPublish(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg border border-blue-600/30 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  <MessageSquareText className="w-4 h-4" />
+                  <span>Save & Ask AI</span>
+                </button>
+              )}
+
               <button
                 type="submit"
-                disabled={
-                  publishing ||
-                  (mode === 'upload' ? !selectedFile : !writtenBody.trim() && !title.trim())
-                }
+                disabled={!canSubmit}
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
                 {publishing && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>{publishing ? 'Saving...' : 'Save to Library'}</span>
+                <span>
+                  {publishing
+                    ? 'Saving...'
+                    : selectedFiles.length > 1
+                    ? `Save ${selectedFiles.length} Notes`
+                    : 'Save to Library'}
+                </span>
               </button>
             </div>
           </div>

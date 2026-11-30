@@ -1,15 +1,259 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getApp, getApps, initializeApp, type FirebaseOptions } from 'firebase/app';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+} from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
-import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
-export const storage = getStorage(app);
+interface EnvFirebaseValues {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+  databaseId: string;
+}
+
+function pickEnv(primary?: string, secondary?: string): string {
+  if (typeof primary === 'string' && primary.trim()) return primary.trim();
+  if (typeof secondary === 'string' && secondary.trim()) return secondary.trim();
+  return '';
+}
+
+function resolveFirebaseSetup(): {
+  options: FirebaseOptions;
+  databaseId?: string;
+  source: 'env';
+  isValid: boolean;
+  missingKeys: string[];
+} {
+  const envCfg: EnvFirebaseValues = {
+    apiKey: pickEnv(
+      import.meta.env.NEXT_PUBLIC_FIREBASE_API_KEY,
+      import.meta.env.VITE_FIREBASE_API_KEY
+    ),
+    authDomain: pickEnv(
+      import.meta.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
+      import.meta.env.VITE_FIREBASE_AUTH_DOMAIN
+    ),
+    projectId: pickEnv(
+      import.meta.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+      import.meta.env.VITE_FIREBASE_PROJECT_ID
+    ),
+    storageBucket: pickEnv(
+      import.meta.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
+      import.meta.env.VITE_FIREBASE_STORAGE_BUCKET
+    ),
+    messagingSenderId: pickEnv(
+      import.meta.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
+      import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID
+    ),
+    appId: pickEnv(
+      import.meta.env.NEXT_PUBLIC_FIREBASE_APP_ID,
+      import.meta.env.VITE_FIREBASE_APP_ID
+    ),
+    databaseId: pickEnv(
+      import.meta.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID,
+      import.meta.env.VITE_FIREBASE_DATABASE_ID
+    ),
+  };
+
+  const requiredPairs: Array<[string, string]> = [
+    ['NEXT_PUBLIC_FIREBASE_API_KEY', envCfg.apiKey],
+    ['NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN', envCfg.authDomain],
+    ['NEXT_PUBLIC_FIREBASE_PROJECT_ID', envCfg.projectId],
+    ['NEXT_PUBLIC_FIREBASE_APP_ID', envCfg.appId],
+  ];
+  const missingKeys = requiredPairs.filter(([, val]) => !val).map(([key]) => key);
+
+  if (missingKeys.length > 0) {
+    console.error(
+      `Missing required Firebase environment variables: ${missingKeys.join(', ')}. Set NEXT_PUBLIC_FIREBASE_* (or VITE_FIREBASE_*) in .env.`
+    );
+  }
+
+  const resolvedDatabaseId =
+    envCfg.databaseId || (envCfg.projectId === 'klasvault' ? 'default' : undefined);
+
+  return {
+    options: {
+      apiKey: envCfg.apiKey,
+      authDomain: envCfg.authDomain,
+      projectId: envCfg.projectId,
+      storageBucket:
+        envCfg.storageBucket ||
+        (envCfg.projectId ? `${envCfg.projectId}.firebasestorage.app` : undefined),
+      messagingSenderId: envCfg.messagingSenderId || undefined,
+      appId: envCfg.appId,
+    },
+    databaseId: resolvedDatabaseId,
+    source: 'env',
+    isValid: missingKeys.length === 0,
+    missingKeys,
+  };
+}
+
+const resolvedSetup = resolveFirebaseSetup();
+
+export const firebaseConfigStatus = {
+  source: resolvedSetup.source,
+  isValid: resolvedSetup.isValid,
+  missingKeys: resolvedSetup.missingKeys,
+  projectId: resolvedSetup.options.projectId || '',
+  authDomain: resolvedSetup.options.authDomain || '',
+  databaseId: resolvedSetup.databaseId || '(default)',
+};
+
+export const firebaseApp =
+  getApps().length > 0 ? getApp() : initializeApp(resolvedSetup.options);
+
+console.info(
+  '[KlasVault Firebase] Active projectId:',
+  firebaseApp.options.projectId,
+  '| databaseId:',
+  resolvedSetup.databaseId || '(default)'
+);
+
+function createFirestoreInstance(app: typeof firebaseApp, databaseId?: string): Firestore {
+  try {
+    const firestoreSettings = {
+      experimentalAutoDetectLongPolling: true,
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    };
+    return databaseId
+      ? initializeFirestore(app, firestoreSettings, databaseId)
+      : initializeFirestore(app, firestoreSettings);
+  } catch {
+    return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+  }
+}
+
+export const db = createFirestoreInstance(firebaseApp, resolvedSetup.databaseId);
+
+export const auth = getAuth(firebaseApp);
+export const storage = getStorage(firebaseApp);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function extractFirebaseErrorCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    return String((error as { code?: unknown }).code || '');
+  }
+  return '';
+}
+
+export function formatFirebaseAuthError(error: unknown): string | null {
+  const code = extractFirebaseErrorCode(error);
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return null;
+    case 'auth/unauthorized-domain':
+      return `This domain (${typeof window !== 'undefined' ? window.location.hostname : 'preview'}) is not yet whitelisted in Firebase Console → Authentication → Settings → Authorized domains. You can still use Demo / Guest Mode right away.`;
+    case 'auth/popup-blocked':
+      return 'Your browser blocked the Google sign-in pop-up. Allow pop-ups for this site or sign in with email and password below.';
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Incorrect email or password. If this is your first time on this KlasVault project, switch to "Create Account" above, or click "Forgot password?".';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists for this email with a different sign-in method. Try Continue with Google or reset your password.';
+    case 'auth/email-already-in-use':
+      return 'An account with that email already exists. Try signing in instead.';
+    case 'auth/weak-password':
+      return 'Please choose a stronger password (at least 6 characters).';
+    case 'auth/invalid-email':
+      return 'Please enter a valid email address.';
+    case 'auth/operation-not-allowed':
+      return 'Email/Password sign-in is not enabled yet in Firebase Console → Authentication → Sign-in method. Use Google Sign-In or Demo / Guest Mode for now.';
+    case 'auth/too-many-requests':
+      return 'Too many sign-in attempts. Wait a minute before trying again, or use Demo / Guest Mode.';
+    case 'auth/network-request-failed':
+      return 'Network error while reaching Firebase Authentication. Check your internet connection and retry.';
+    case 'auth/user-disabled':
+      return 'This account has been disabled in Firebase Authentication.';
+    case 'auth/requires-recent-login':
+      return 'Please sign out and sign back in to complete this security action.';
+    default: {
+      const msg = error instanceof Error ? error.message : String(error || 'Unknown error');
+      if (msg.toLowerCase().includes('unauthorized-domain')) {
+        return 'This preview domain is not whitelisted in Firebase Authorized Domains yet. Use Demo / Guest Mode or add this domain in Firebase Console.';
+      }
+      return code ? `${code}: ${msg}` : msg;
+    }
+  }
+}
+
+export function formatExactError(error: unknown): string {
+  const code = extractFirebaseErrorCode(error);
+  const rawMessage = error instanceof Error ? error.message : String(error || 'Unknown error');
+  let cleanMessage = rawMessage;
+  if (rawMessage.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawMessage) as { error?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error) {
+        cleanMessage = parsed.error;
+      }
+    } catch {
+      // Keep rawMessage
+    }
+  }
+  return code ? `${code}: ${cleanMessage}` : cleanMessage;
+}
+
+export async function signInWithGoogle(): Promise<User> {
+  const result = await signInWithPopup(auth, googleProvider);
+  return result.user;
+}
+
+export async function signInWithEmail(email: string, password: string): Promise<User> {
+  const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return result.user;
+}
+
+export async function signUpWithEmail(
+  email: string,
+  password: string,
+  displayName?: string
+): Promise<User> {
+  const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const cleanName = displayName?.trim();
+  if (cleanName) {
+    try {
+      await updateProfile(result.user, { displayName: cleanName.slice(0, 120) });
+    } catch {
+      // Non-fatal profile display name update
+    }
+  }
+  return result.user;
+}
+
+export async function sendPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
+export async function signOutCurrentUser(): Promise<void> {
+  await signOut(auth);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -60,14 +304,98 @@ export function handleFirestoreError(
     path,
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  const wrapped = new Error(JSON.stringify(errInfo)) as Error & { code?: string };
+  const code = extractFirebaseErrorCode(error);
+  if (code) wrapped.code = code;
+  throw wrapped;
+}
+
+let currentFirestoreSetupNotice: string | null = null;
+const firestoreNoticeListeners = new Set<(notice: string | null) => void>();
+
+function setFirestoreSetupNotice(notice: string | null) {
+  currentFirestoreSetupNotice = notice;
+  for (const listener of firestoreNoticeListeners) {
+    listener(notice);
+  }
+}
+
+export function subscribeFirestoreSetupNotice(
+  listener: (notice: string | null) => void
+): () => void {
+  firestoreNoticeListeners.add(listener);
+  listener(currentFirestoreSetupNotice);
+  return () => {
+    firestoreNoticeListeners.delete(listener);
+  };
+}
+
+export function isFirestoreUnavailableError(error: unknown): boolean {
+  const code = extractFirebaseErrorCode(error).toLowerCase();
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  if (code === 'unavailable' || code === 'failed-precondition') return true;
+  if (
+    msg.includes('the client is offline') ||
+    msg.includes('permission denied on the service') ||
+    msg.includes('cloud firestore api has not been used') ||
+    msg.includes('database') && msg.includes('does not exist')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function diagnoseFirestoreOfflineReason(): Promise<'service_disabled' | 'db_missing' | 'reachable' | 'unknown'> {
+  const projectId = resolvedSetup.options.projectId;
+  const apiKey = resolvedSetup.options.apiKey;
+  if (!projectId || !apiKey) return 'unknown';
+
+  const dbPath = resolvedSetup.databaseId || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(dbPath)}/documents/test/connection?key=${encodeURIComponent(
+    apiKey
+  )}`;
+
+  try {
+    const res = await fetch(url);
+    const body = await res.text();
+    if (
+      res.status === 403 &&
+      (body.includes('Permission denied on the service') || body.includes('ACCESS_DENIED') || body.includes('SERVICE_DISABLED'))
+    ) {
+      return 'service_disabled';
+    }
+    if (res.status === 404 || body.includes('does not exist')) {
+      return 'db_missing';
+    }
+    if (res.status === 403 && body.includes('Missing or insufficient permissions')) {
+      return 'reachable';
+    }
+    return res.ok ? 'reachable' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 async function testConnection() {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    setFirestoreSetupNotice(null);
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    if (isFirestoreUnavailableError(error)) {
+      const diagnosis = await diagnoseFirestoreOfflineReason();
+      const projectId = resolvedSetup.options.projectId || 'your Firebase project';
+      if (diagnosis === 'service_disabled' || diagnosis === 'db_missing') {
+        const notice = `Cloud Firestore is not enabled yet on Firebase project "${projectId}". Open Firebase Console → Build → Firestore Database → Create database (Native mode) and publish firestore.rules to activate cloud sync.`;
+        setFirestoreSetupNotice(notice);
+        console.warn(notice);
+        return;
+      }
+      if (diagnosis === 'reachable') {
+        setFirestoreSetupNotice(null);
+        return;
+      }
       console.error('Please check your Firebase configuration.');
     }
   }

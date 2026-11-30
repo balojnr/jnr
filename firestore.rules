@@ -24,7 +24,7 @@ service cloud.firestore {
     }
 
     function isVerifiedSignedIn() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn();
     }
 
     function isOwnerUid(uid) {

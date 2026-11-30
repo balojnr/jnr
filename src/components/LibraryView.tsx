@@ -17,8 +17,10 @@ import {
   Plus,
   Search,
   Share2,
+  Sparkles,
   StickyNote,
   Trash2,
+  X,
 } from 'lucide-react';
 import { resolveNoteBlob } from '../lib/vaultService';
 import { buildCourseShareUrl } from '../lib/shareCourse';
@@ -37,7 +39,9 @@ export type LibraryFilter = 'all' | 'recent' | string;
 interface LibraryViewProps {
   storageUserId: string;
   isCloudConnected: boolean;
+  isDemoSession?: boolean;
   onConnectCloud: () => void;
+  onStartDemoSession?: () => void;
   courses: CourseFolder[];
   notes: LectureNote[];
   flashcards: Flashcard[];
@@ -67,7 +71,9 @@ function buildReadableExcerpt(markdown: string): string {
 export function LibraryView({
   storageUserId,
   isCloudConnected,
+  isDemoSession = false,
   onConnectCloud,
+  onStartDemoSession,
   courses,
   notes,
   flashcards,
@@ -440,12 +446,22 @@ export function LibraryView({
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
-                type="search"
+                type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search your private notes by title, course code, or topic..."
-                className="w-full pl-10 pr-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+                className="w-full pl-10 pr-9 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                  className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -703,7 +719,9 @@ export function LibraryView({
                 {notes.length === 0
                   ? isCloudConnected
                     ? 'Every account starts with a clean, private space. Upload your first PDF, Word doc, text file, or whiteboard photo to get started.'
-                    : 'Sign in with Google once so your notes, photos, and study chats automatically appear on your phone, tablet, and computer.'
+                    : isDemoSession
+                    ? 'You are in an isolated local Demo Session. Upload PDFs, Word docs, text files, or photos and test AI Study Chat immediately.'
+                    : 'Sign in with Google or Email once so your notes, photos, and study chats sync across devices—or try Demo Mode right away.'
                   : 'Try clearing your search query or upload a new lecture note to this course folder.'}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-3">
@@ -726,14 +744,24 @@ export function LibraryView({
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
                   >
                     <Cloud className="w-4 h-4" />
-                    <span>Continue with Google</span>
+                    <span>Sign In / Create Account</span>
+                  </button>
+                )}
+                {!isCloudConnected && !isDemoSession && onStartDemoSession && (
+                  <button
+                    type="button"
+                    onClick={onStartDemoSession}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <span>Demo / Guest Mode</span>
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => onOpenUpload(activeCourseDefault)}
                   className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg cursor-pointer ${
-                    isCloudConnected
+                    isCloudConnected || isDemoSession
                       ? 'bg-blue-600 text-white hover:bg-blue-700'
                       : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
                   }`}

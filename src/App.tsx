@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import {
   BookOpen,
@@ -8,13 +8,24 @@ import {
   CheckCircle2,
   Cloud,
   CloudOff,
+  Loader2,
   LogOut,
   MessageSquareText,
   Moon,
+  Sparkles,
   Sun,
   X,
 } from 'lucide-react';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from './lib/firebase';
+import {
+  auth,
+  db,
+  formatExactError,
+  handleFirestoreError,
+  isFirestoreUnavailableError,
+  OperationType,
+  signOutCurrentUser,
+  subscribeFirestoreSetupNotice,
+} from './lib/firebase';
 import {
   deleteFileBlob,
   getFileBlob,
@@ -54,6 +65,7 @@ import {
 import {
   computeNextSm2Schedule,
   getTodayDateKey,
+  inferMimeType,
   normalizeCourseCode,
   pickCourseColor,
   sanitizeId,
@@ -73,6 +85,7 @@ import {
   type TodoPriority,
   type TodoTimeSlot,
 } from './types/vault';
+import { AuthModal } from './components/AuthModal';
 import { CalculatorDrawer } from './components/CalculatorDrawer';
 import { CourseGradebookModal } from './components/CourseGradebookModal';
 import { DocumentReaderModal } from './components/DocumentReaderModal';
@@ -81,6 +94,7 @@ import { LibraryView, type LibraryFilter } from './components/LibraryView';
 import { PracticeModal, type PracticeMode } from './components/PracticeModal';
 import { StudyChatView } from './components/StudyChatView';
 import { StudyPlannerView } from './components/StudyPlannerView';
+import { ToastContainer, type ToastItem } from './components/ToastContainer';
 import { UploadNoteModal } from './components/UploadNoteModal';
 
 type ActiveTab = 'library' | 'chat' | 'planner';
@@ -148,17 +162,41 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('library');
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>('all');
 
-  // Auth state
+  // Auth & isolated demo session state
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [profileReadyUid, setProfileReadyUid] = useState<string | null>(null);
-  const [syncingAuth, setSyncingAuth] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [firestoreSetupNotice, setFirestoreSetupNotice] = useState<string | null>(null);
+  const [dismissedSetupNotice, setDismissedSetupNotice] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const [demoSessionId, setDemoSessionId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const saved = window.localStorage.getItem('klasvault_demo_session_id');
+    return saved && saved.startsWith('demo_user_') ? saved : null;
+  });
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const isCloudConnected = Boolean(user && user.emailVerified);
-  const activeUserId = isCloudConnected && user ? user.uid : 'guest';
+  const isCloudConnected = Boolean(user);
+  const isDemoSession = !user && Boolean(demoSessionId);
+  const activeUserId = user ? user.uid : demoSessionId || 'guest';
   const loadedForUidRef = useRef<string | null>(null);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (message: string, variant: ToastItem['variant'] = 'success') => {
+      const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, variant, message }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4000);
+    },
+    []
+  );
 
   // Strict per-user scoped local state (starts 100% empty — zero trial/sample notes)
   const [localCourses, setLocalCourses] = useState<CourseFolder[]>([]);
@@ -217,6 +255,17 @@ export default function App() {
   const [chatAttachments, setChatAttachments] = useState<ChatAttachment[]>([]);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [examCramMode, setExamCramMode] = useState(false);
+  const [isChatStreaming, setIsChatStreaming] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [pendingCloudOps, setPendingCloudOps] = useState(0);
+  const [snapshotSyncState, setSnapshotSyncState] = useState<'synced' | 'syncing' | 'offline'>(
+    'synced'
+  );
+  const snapshotMetaRef = useRef<
+    Record<string, { hasPendingWrites: boolean; fromCache: boolean }>
+  >({});
 
   const courses = isCloudConnected ? cloudCourses : localCourses;
   const notes = isCloudConnected ? cloudNotes : localNotes;
@@ -246,8 +295,54 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    return subscribeFirestoreSetupNotice((notice) => {
+      setFirestoreSetupNotice(notice);
+      if (notice) setDismissedSetupNotice(false);
+    });
+  }, []);
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  const updateCollectionMeta = useCallback(
+    (key: string, hasPendingWrites: boolean, fromCache: boolean) => {
+      snapshotMetaRef.current[key] = { hasPendingWrites, fromCache };
+      const values = Object.values(snapshotMetaRef.current);
+      const anyPending = values.some((v) => v.hasPendingWrites);
+      const allFromCache = values.length > 0 && values.every((v) => v.fromCache);
+      if (anyPending) {
+        setSnapshotSyncState('syncing');
+      } else if (allFromCache) {
+        setSnapshotSyncState('offline');
+      } else {
+        setSnapshotSyncState('synced');
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
     const onUnhandledRejection = (event: PromiseRejectionEvent) => {
-      console.error('Unhandled async rejection:', event.reason);
+      const reason = event.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || '');
+      const stack = reason instanceof Error ? reason.stack || '' : '';
+      // Vite HMR WebSocket is intentionally disabled in preview environments
+      if (
+        msg.includes('WebSocket closed without opened') ||
+        stack.includes('@vite/client')
+      ) {
+        event.preventDefault();
+        return;
+      }
+      console.error('Unhandled async rejection:', reason);
       event.preventDefault();
     };
     window.addEventListener('unhandledrejection', onUnhandledRejection);
@@ -330,12 +425,19 @@ export default function App() {
     setGuestPendingCounts(null);
     setAuthError(null);
     setUploadModalState({ open: false });
+    snapshotMetaRef.current = {};
+    setSnapshotSyncState('synced');
     autoSyncedLocalChatsRef.current.clear();
   }, []);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (currentUser) => {
-      const nextUid = currentUser && currentUser.emailVerified ? currentUser.uid : 'guest';
+      const savedDemo =
+        typeof window !== 'undefined'
+          ? window.localStorage.getItem('klasvault_demo_session_id')
+          : null;
+      const activeDemo = savedDemo && savedDemo.startsWith('demo_user_') ? savedDemo : null;
+      const nextUid = currentUser ? currentUser.uid : activeDemo || 'guest';
 
       // Clear all in-memory state before loading the new user's scoped namespace
       loadedForUidRef.current = null;
@@ -343,6 +445,11 @@ export default function App() {
       setAvatarFailed(false);
       setProfileReadyUid(null);
       setUser(currentUser);
+      if (currentUser) {
+        setDemoSessionId(null);
+      } else {
+        setDemoSessionId(activeDemo);
+      }
       setAuthReady(true);
 
       const scoped = loadUserScopedLibrary(nextUid);
@@ -355,7 +462,7 @@ export default function App() {
       setLocalFlashcards(scoped.flashcards);
       setLocalAssessments(scoped.assessments);
 
-      if (currentUser && currentUser.emailVerified) {
+      if (currentUser) {
         const guestScoped = loadUserScopedLibrary('guest');
         if (
           guestScoped.notes.length > 0 ||
@@ -378,18 +485,20 @@ export default function App() {
           })
           .catch((err) => {
             console.warn('Cloud profile sync warning:', err);
-            setAuthError(
-              'Unable to finish connecting your cloud profile. Check your connection and try again.'
-            );
+            const detail = formatExactError(err);
+            pushToast(detail, 'error');
+            if (!isFirestoreUnavailableError(err)) {
+              setAuthError(detail);
+            }
           });
       }
     });
     return () => unsub();
-  }, [resetWorkspaceState]);
+  }, [resetWorkspaceState, pushToast]);
 
   // Strict per-user Firestore listeners under users/{userId}/courses, notes, and chats
   useEffect(() => {
-    if (!authReady || !user || !user.emailVerified) return;
+    if (!authReady || !user) return;
 
     const uid = user.uid;
     const coursesQuery = query(
@@ -417,9 +526,24 @@ export default function App() {
       where('ownerId', '==', uid)
     );
 
+    const handleListenerError = (error: unknown, path: string) => {
+      if (isFirestoreUnavailableError(error)) {
+        setSnapshotSyncState('offline');
+        console.warn(`Firestore listener paused (${path}):`, error);
+        return;
+      }
+      handleFirestoreError(error, OperationType.LIST, path);
+    };
+
     const unsubCourses = onSnapshot(
       coursesQuery,
+      { includeMetadataChanges: true },
       (snapshot) => {
+        updateCollectionMeta(
+          'courses',
+          snapshot.metadata.hasPendingWrites,
+          snapshot.metadata.fromCache
+        );
         const list: CourseFolder[] = snapshot.docs.map((d) => {
           const data = d.data();
           return {
@@ -437,12 +561,18 @@ export default function App() {
         list.sort((a, b) => a.code.localeCompare(b.code));
         setCloudCourses(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/courses`)
+      (error) => handleListenerError(error, `users/${uid}/courses`)
     );
 
     const unsubNotes = onSnapshot(
       notesQuery,
+      { includeMetadataChanges: true },
       (snapshot) => {
+        updateCollectionMeta(
+          'notes',
+          snapshot.metadata.hasPendingWrites,
+          snapshot.metadata.fromCache
+        );
         const list: LectureNote[] = snapshot.docs.map((d) => {
           const data = d.data();
           return {
@@ -471,12 +601,18 @@ export default function App() {
         list.sort((a, b) => b.createdAtMs - a.createdAtMs);
         setCloudNotes(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/notes`)
+      (error) => handleListenerError(error, `users/${uid}/notes`)
     );
 
     const unsubChats = onSnapshot(
       chatsQuery,
+      { includeMetadataChanges: true },
       (snapshot) => {
+        updateCollectionMeta(
+          'chats',
+          snapshot.metadata.hasPendingWrites,
+          snapshot.metadata.fromCache
+        );
         const list: ChatSession[] = snapshot.docs.map((d) => {
           const data = d.data();
           const msgs: ChatMessage[] = Array.isArray(data.messages)
@@ -505,12 +641,18 @@ export default function App() {
         list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
         setCloudChats(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/chats`)
+      (error) => handleListenerError(error, `users/${uid}/chats`)
     );
 
     const unsubTodos = onSnapshot(
       todosQuery,
+      { includeMetadataChanges: true },
       (snapshot) => {
+        updateCollectionMeta(
+          'todos',
+          snapshot.metadata.hasPendingWrites,
+          snapshot.metadata.fromCache
+        );
         const list: StudyTodoItem[] = snapshot.docs.map((d) => {
           const data = d.data();
           const slot = data.timeSlot;
@@ -550,12 +692,18 @@ export default function App() {
         list.sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate) || a.createdAtMs - b.createdAtMs);
         setCloudTodos(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/todos`)
+      (error) => handleListenerError(error, `users/${uid}/todos`)
     );
 
     const unsubFlashcards = onSnapshot(
       flashcardsQuery,
+      { includeMetadataChanges: true },
       (snapshot) => {
+        updateCollectionMeta(
+          'flashcards',
+          snapshot.metadata.hasPendingWrites,
+          snapshot.metadata.fromCache
+        );
         const list: Flashcard[] = snapshot.docs.map((d) => {
           const data = d.data();
           return {
@@ -579,12 +727,18 @@ export default function App() {
         list.sort((a, b) => a.nextReviewAtMs - b.nextReviewAtMs);
         setCloudFlashcards(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/flashcards`)
+      (error) => handleListenerError(error, `users/${uid}/flashcards`)
     );
 
     const unsubAssessments = onSnapshot(
       assessmentsQuery,
+      { includeMetadataChanges: true },
       (snapshot) => {
+        updateCollectionMeta(
+          'assessments',
+          snapshot.metadata.hasPendingWrites,
+          snapshot.metadata.fromCache
+        );
         const list: CourseAssessment[] = snapshot.docs.map((d) => {
           const data = d.data();
           const cat = data.category;
@@ -615,7 +769,7 @@ export default function App() {
         list.sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'));
         setCloudAssessments(list);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, `users/${uid}/assessments`)
+      (error) => handleListenerError(error, `users/${uid}/assessments`)
     );
 
     return () => {
@@ -626,7 +780,7 @@ export default function App() {
       unsubFlashcards();
       unsubAssessments();
     };
-  }, [authReady, user]);
+  }, [authReady, user, updateCollectionMeta]);
 
   // Auto-sync any local chats saved under this signed-in account that aren't in Firestore yet
   useEffect(() => {
@@ -647,11 +801,11 @@ export default function App() {
 
   // Live-sync active Study Chat conversation when updated from another device
   useEffect(() => {
-    if (!isCloudConnected || !activeChatId) return;
-    const isStreamingLocally = chatMessages.some(
+    if (!isCloudConnected || !activeChatId || isChatStreaming) return;
+    const isStreamingPlaceholder = chatMessages.some(
       (m) => m.role === 'assistant' && m.text === ''
     );
-    if (isStreamingLocally) return;
+    if (isStreamingPlaceholder) return;
 
     const remote = cloudChats.find((s) => s.id === activeChatId);
     if (!remote || remote.messages.length === 0) return;
@@ -665,7 +819,7 @@ export default function App() {
       setChatMessages(hydrateSessionMessages(remote, notes));
       setExamCramMode(remote.examCramMode);
     }
-  }, [isCloudConnected, activeChatId, cloudChats, chatMessages, notes]);
+  }, [isCloudConnected, activeChatId, isChatStreaming, cloudChats, chatMessages, notes]);
 
   // Explicit Course Rep 1-Link Share import scoped strictly to the active user
   useEffect(() => {
@@ -786,76 +940,113 @@ export default function App() {
     })();
   }, [authReady, pendingShareToken, isCloudConnected, user, profileReadyUid, activeUserId, courses, notes]);
 
-  const handlePublishNote = async (payload: {
-    file: File;
-    courseCode: string;
-    title: string;
-    topics: string[];
-    contentText: string;
-  }) => {
-    const cleanCode = normalizeCourseCode(payload.courseCode);
-    const now = Date.now();
-    const noteId = generateId('note');
-    const ownerId = activeUserId;
+  const handlePublishNote = useCallback(
+    async (payload: {
+      file: File;
+      courseCode: string;
+      title: string;
+      topics: string[];
+      contentText: string;
+      onProgress?: (pct: number) => void;
+    }): Promise<LectureNote> => {
+      const cleanCode = normalizeCourseCode(payload.courseCode);
+      const now = Date.now();
+      const noteId = generateId('note');
+      const ownerId = activeUserId;
+      const resolvedMime = inferMimeType(payload.file.name, payload.file.type);
 
-    if (isCloudConnected && user && profileReadyUid !== user.uid) {
-      await ensureUserProfile(user);
-      setProfileReadyUid(user.uid);
-    }
+      await saveFileBlob(ownerId, noteId, payload.file, payload.contentText);
+      payload.onProgress?.(10);
 
-    await saveFileBlob(ownerId, noteId, payload.file, payload.contentText);
+      const existingCourse = courses.find(
+        (c) => c.code.toUpperCase() === cleanCode.toUpperCase()
+      );
 
-    const existingCourse = courses.find(
-      (c) => c.code.toUpperCase() === cleanCode.toUpperCase()
-    );
+      const newCourse: CourseFolder | null = !existingCourse
+        ? {
+            id: generateId('course'),
+            ownerId,
+            visibility: 'private',
+            code: cleanCode,
+            name: cleanCode,
+            color: pickCourseColor(cleanCode),
+            createdAtMs: now,
+            updatedAtMs: now,
+          }
+        : null;
 
-    if (!existingCourse) {
-      const courseId = generateId('course');
-      const color = pickCourseColor(cleanCode);
-      const newCourse: CourseFolder = {
-        id: courseId,
+      const newNote: LectureNote = {
+        id: noteId,
         ownerId,
         visibility: 'private',
-        code: cleanCode,
-        name: cleanCode,
-        color,
+        courseCode: cleanCode,
+        title: payload.title,
+        fileName: payload.file.name,
+        mimeType: resolvedMime,
+        fileSize: payload.file.size,
+        contentText: payload.contentText,
+        topics: sanitizeTopics(payload.topics),
         createdAtMs: now,
         updatedAtMs: now,
       };
+
       if (isCloudConnected && user) {
-        await createCloudCourse(user.uid, courseId, cleanCode, cleanCode, color);
+        setPendingCloudOps((c) => c + 1);
+        try {
+          if (profileReadyUid !== user.uid) {
+            await ensureUserProfile(user);
+            setProfileReadyUid(user.uid);
+          }
+          if (newCourse) {
+            await createCloudCourse(
+              user.uid,
+              newCourse.id,
+              newCourse.code,
+              newCourse.name,
+              newCourse.color
+            );
+          }
+          await createCloudNote(newNote, user.uid);
+          payload.onProgress?.(25);
+          const syncResult = await uploadCloudNoteFile(
+            user.uid,
+            newNote,
+            payload.file,
+            payload.onProgress
+          );
+          if (syncResult === 'failed') {
+            pushToast('Note saved to your private Vault (text synced; file cached locally).', 'info');
+          } else {
+            pushToast('Note saved to your private Vault', 'success');
+          }
+        } catch (cloudErr) {
+          console.warn('Cloud upload fallback to local vault:', cloudErr);
+          if (newCourse) {
+            setLocalCourses((prev) =>
+              [...prev, newCourse].sort((a, b) => a.code.localeCompare(b.code))
+            );
+          }
+          setLocalNotes((prev) => [newNote, ...prev]);
+          payload.onProgress?.(100);
+          pushToast('Note saved to your private Vault (local backup)', 'info');
+        } finally {
+          setPendingCloudOps((c) => Math.max(0, c - 1));
+        }
       } else {
-        setLocalCourses((prev) => [...prev, newCourse].sort((a, b) => a.code.localeCompare(b.code)));
+        if (newCourse) {
+          setLocalCourses((prev) =>
+            [...prev, newCourse].sort((a, b) => a.code.localeCompare(b.code))
+          );
+        }
+        setLocalNotes((prev) => [newNote, ...prev]);
+        payload.onProgress?.(100);
+        pushToast('Note saved to your private Vault', 'success');
       }
-    }
 
-    const newNote: LectureNote = {
-      id: noteId,
-      ownerId,
-      visibility: 'private',
-      courseCode: cleanCode,
-      title: payload.title,
-      fileName: payload.file.name,
-      mimeType: payload.file.type || 'application/octet-stream',
-      fileSize: payload.file.size,
-      contentText: payload.contentText,
-      topics: sanitizeTopics(payload.topics),
-      createdAtMs: now,
-      updatedAtMs: now,
-    };
-
-    if (isCloudConnected && user) {
-      await createCloudNote(newNote, user.uid);
-      const syncResult = await uploadCloudNoteFile(user.uid, newNote, payload.file);
-      if (syncResult === 'failed') {
-        setSharedImportBanner(
-          'Saved note text to your cloud account, but the original file exceeded cloud sync limits.'
-        );
-      }
-    } else {
-      setLocalNotes((prev) => [newNote, ...prev]);
-    }
-  };
+      return newNote;
+    },
+    [activeUserId, courses, isCloudConnected, profileReadyUid, pushToast, user]
+  );
 
   const handleUpdateNote = async (
     note: LectureNote,
@@ -1046,6 +1237,7 @@ export default function App() {
       });
 
       if (isCloudConnected && user) {
+        setPendingCloudOps((c) => c + 1);
         void (async () => {
           try {
             if (profileReadyUid !== user.uid) {
@@ -1058,6 +1250,8 @@ export default function App() {
             setAuthError(
               'Your chat was saved on this device, but cloud sync could not complete. Check your connection and try another message.'
             );
+          } finally {
+            setPendingCloudOps((c) => Math.max(0, c - 1));
           }
         })();
       }
@@ -1124,19 +1318,14 @@ export default function App() {
 
   const handleAttachLibraryNote = useCallback(
     async (note: LectureNote) => {
-      let base64Data: string | undefined;
-      if (!note.contentText || note.contentText.trim().length < 20) {
-        try {
-          const blob = await resolveNoteBlob(activeUserId, isCloudConnected, note);
-          if (blob) {
-            base64Data = await readBlobAsBase64(blob);
-          }
-        } catch (err) {
-          console.warn('Attach library note warning:', err);
-          setAuthError('Unable to read the original file for this note. Attaching its text summary instead.');
-        }
-      }
+      const trimmedText = (note.contentText || '').trim();
+      const needsBinaryFallback =
+        trimmedText.length < 40 ||
+        trimmedText.startsWith('Original file "') ||
+        trimmedText.startsWith('Word document saved in your private Vault.');
+      const resolvedMime = inferMimeType(note.fileName, note.mimeType);
 
+      // Attach optimistically right away so 1-click "Send to AI Chat" has zero UI lag
       setChatAttachments((prev) => {
         if (prev.some((a) => a.id === note.id)) return prev;
         return [
@@ -1146,14 +1335,32 @@ export default function App() {
             title: note.title,
             courseCode: note.courseCode,
             fileName: note.fileName,
-            mimeType: note.mimeType,
+            mimeType: resolvedMime,
             fileSize: note.fileSize,
             contentText: note.contentText,
-            base64Data,
             source: 'library',
           },
         ];
       });
+
+      if (needsBinaryFallback) {
+        try {
+          const blob = await resolveNoteBlob(activeUserId, isCloudConnected, note);
+          if (blob && blob.size <= 14 * 1024 * 1024) {
+            const base64Data = await readBlobAsBase64(blob);
+            if (base64Data) {
+              setChatAttachments((prev) =>
+                prev.map((a) => (a.id === note.id ? { ...a, base64Data } : a))
+              );
+            }
+          }
+        } catch (err) {
+          console.warn('Attach library note warning:', err);
+          setAuthError(
+            'Unable to read the original file for this note. Attaching its text summary instead.'
+          );
+        }
+      }
     },
     [activeUserId, isCloudConnected]
   );
@@ -1163,9 +1370,9 @@ export default function App() {
       const matching = notes.filter(
         (n) => n.courseCode.toUpperCase() === courseCode.toUpperCase()
       );
-      for (const note of matching) {
-        await handleAttachLibraryNote(note);
-      }
+      matching.forEach((note) => {
+        void handleAttachLibraryNote(note);
+      });
       setExamCramMode(true);
     },
     [notes, handleAttachLibraryNote]
@@ -1173,7 +1380,7 @@ export default function App() {
 
   const handleExamCramCourse = useCallback(
     async (courseCode: string) => {
-      await handleAttachCourseFolder(courseCode);
+      void handleAttachCourseFolder(courseCode);
       setActiveTab('chat');
     },
     [handleAttachCourseFolder]
@@ -1181,7 +1388,20 @@ export default function App() {
 
   const handleAskAIWithNote = useCallback(
     async (note: LectureNote) => {
-      await handleAttachLibraryNote(note);
+      void handleAttachLibraryNote(note);
+      setActiveTab('chat');
+    },
+    [handleAttachLibraryNote]
+  );
+
+  const handleSendUploadedNotesToChat = useCallback(
+    (uploadedNotes: LectureNote[]) => {
+      for (const note of uploadedNotes) {
+        void handleAttachLibraryNote(note);
+      }
+      if (uploadedNotes.length > 1) {
+        setExamCramMode(true);
+      }
       setActiveTab('chat');
     },
     [handleAttachLibraryNote]
@@ -1192,6 +1412,7 @@ export default function App() {
     for (const file of fileArray) {
       try {
         const attId = generateId('device');
+        const resolvedMime = inferMimeType(file.name, file.type);
         let contentText: string | undefined;
         let base64Data: string | undefined;
 
@@ -1208,7 +1429,7 @@ export default function App() {
             title: file.name.replace(/\.[^/.]+$/, '') || file.name,
             courseCode: 'Uploaded',
             fileName: file.name,
-            mimeType: file.type || 'application/octet-stream',
+            mimeType: resolvedMime,
             fileSize: file.size,
             contentText,
             base64Data,
@@ -1686,42 +1907,58 @@ export default function App() {
     setGuestPendingCounts(null);
   }, []);
 
-  const handleConnectCloud = async () => {
-    if (syncingAuth) return;
-    setSyncingAuth(true);
+  const handleOpenAuthModal = () => {
     setAuthError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (error) {
-      const code =
-        typeof error === 'object' && error !== null && 'code' in error
-          ? String((error as { code?: unknown }).code || '')
-          : '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        // User intentionally closed or dismissed the sign-in window; no error needed.
-        return;
-      }
-      if (code === 'auth/popup-blocked') {
-        setAuthError(
-          'Your browser blocked the Google sign-in window. Please allow pop-ups for this site and tap Sign In again.'
-        );
-      } else if (code === 'auth/unauthorized-domain') {
-        setAuthError(
-          'This site domain is not yet authorized for Google Sign-In in Firebase Authentication settings.'
-        );
-      } else {
-        setAuthError('Unable to sign in with Google right now. Please try again in a moment.');
-      }
-    } finally {
-      setSyncingAuth(false);
-    }
+    setAuthModalOpen(true);
   };
+
+  const handleStartDemoSession = useCallback(() => {
+    const nextDemoId = `demo_user_${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      window.localStorage.setItem('klasvault_demo_session_id', nextDemoId);
+    } catch {
+      // Ignore storage errors
+    }
+    loadedForUidRef.current = null;
+    resetWorkspaceState();
+    setDemoSessionId(nextDemoId);
+    const scoped = loadUserScopedLibrary(nextDemoId);
+    loadedForUidRef.current = nextDemoId;
+    setLocalCourses(scoped.courses);
+    setLocalNotes(scoped.notes);
+    setLocalChats(scoped.chats);
+    setLocalQuizResults(scoped.quizResults);
+    setLocalTodos(scoped.todos);
+    setLocalFlashcards(scoped.flashcards);
+    setLocalAssessments(scoped.assessments);
+    pushToast(`Demo session active (${nextDemoId}) — isolated local storage ready.`, 'info');
+  }, [resetWorkspaceState, pushToast]);
 
   const handleSignOut = async () => {
     loadedForUidRef.current = null;
     resetWorkspaceState();
+    if (demoSessionId) {
+      try {
+        window.localStorage.removeItem('klasvault_demo_session_id');
+      } catch {
+        // Ignore storage errors
+      }
+      setDemoSessionId(null);
+      const guestScoped = loadUserScopedLibrary('guest');
+      loadedForUidRef.current = 'guest';
+      setLocalCourses(guestScoped.courses);
+      setLocalNotes(guestScoped.notes);
+      setLocalChats(guestScoped.chats);
+      setLocalQuizResults(guestScoped.quizResults);
+      setLocalTodos(guestScoped.todos);
+      setLocalFlashcards(guestScoped.flashcards);
+      setLocalAssessments(guestScoped.assessments);
+      pushToast('Exited demo session', 'info');
+      return;
+    }
     try {
-      await signOut(auth);
+      await signOutCurrentUser();
+      pushToast('Signed out', 'info');
     } catch {
       // Ignore transient sign-out errors after local state reset
     }
@@ -1838,10 +2075,45 @@ export default function App() {
             </button>
 
             {isCloudConnected && user ? (
-              <div className="inline-flex items-center gap-1.5 pl-1.5 border-l border-slate-200 dark:border-slate-800">
-                <span title={`Signed in as ${user.email}`} className="text-emerald-500">
-                  <Cloud className="w-4 h-4" />
-                </span>
+              <div className="inline-flex items-center gap-2 pl-2 border-l border-slate-200 dark:border-slate-800">
+                {(() => {
+                  const effectiveSync = !isOnline
+                    ? 'offline'
+                    : pendingCloudOps > 0 || snapshotSyncState === 'syncing'
+                    ? 'syncing'
+                    : snapshotSyncState;
+                  if (effectiveSync === 'offline') {
+                    return (
+                      <span
+                        title="Offline cached locally — changes will sync automatically when reconnected"
+                        className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-500/30 bg-amber-500/10 text-[11px] font-medium text-amber-700 dark:text-amber-300 whitespace-nowrap"
+                      >
+                        <CloudOff className="w-3 h-3 shrink-0" />
+                        <span>Offline cached</span>
+                      </span>
+                    );
+                  }
+                  if (effectiveSync === 'syncing') {
+                    return (
+                      <span
+                        title="Syncing notes & chats across your devices..."
+                        className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-blue-500/30 bg-blue-500/10 text-[11px] font-medium text-blue-700 dark:text-blue-300 whitespace-nowrap"
+                      >
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                        <span>Syncing...</span>
+                      </span>
+                    );
+                  }
+                  return (
+                    <span
+                      title={`Synced across your devices (${user.email})`}
+                      className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-500/25 bg-emerald-500/10 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap"
+                    >
+                      <Cloud className="w-3 h-3 shrink-0" />
+                      <span>Synced</span>
+                    </span>
+                  );
+                })()}
                 {user.photoURL && !avatarFailed ? (
                   <img
                     src={user.photoURL}
@@ -1865,34 +2137,62 @@ export default function App() {
                   <LogOut className="w-3.5 h-3.5" />
                 </button>
               </div>
+            ) : isDemoSession && demoSessionId ? (
+              <div className="inline-flex items-center gap-1.5 pl-1.5 border-l border-slate-200 dark:border-slate-800">
+                <span
+                  title={`Isolated local session: ${demoSessionId}`}
+                  className="hidden sm:inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Demo Mode</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleOpenAuthModal}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  aria-label="Exit demo session"
+                  title="Exit demo session"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
-                onClick={() => void handleConnectCloud()}
-                disabled={syncingAuth}
-                title="Sign in with Google to access your notes on any device"
+                onClick={handleOpenAuthModal}
+                title="Sign in, create an account, or launch Demo Mode"
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer shrink-0"
               >
                 <CloudOff className="w-3.5 h-3.5 text-slate-400" />
-                <span>{syncingAuth ? 'Signing in...' : 'Sign In'}</span>
+                <span>Sign In</span>
               </button>
             )}
           </div>
         </div>
       </header>
 
-      {/* Auth Notice Banner (only for actionable sign-in issues) */}
-      {authError && (
+      {/* Auth & Cloud Setup Notice Banner */}
+      {(authError || (isCloudConnected && firestoreSetupNotice && !dismissedSetupNotice)) && (
         <div
           role="alert"
           className="bg-amber-500/10 border-b border-amber-500/20 px-4 sm:px-6 py-2.5"
         >
           <div className="max-w-7xl mx-auto flex items-center justify-between gap-3 text-xs font-medium text-amber-900 dark:text-amber-200">
-            <span>{authError}</span>
+            <span>{authError || firestoreSetupNotice}</span>
             <button
               type="button"
-              onClick={() => setAuthError(null)}
-              aria-label="Dismiss sign-in notice"
+              onClick={() => {
+                if (authError) setAuthError(null);
+                else setDismissedSetupNotice(true);
+              }}
+              aria-label="Dismiss notice"
               className="p-1 rounded hover:bg-amber-500/20 cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
@@ -1976,7 +2276,9 @@ export default function App() {
           <LibraryView
             storageUserId={activeUserId}
             isCloudConnected={isCloudConnected}
-            onConnectCloud={() => void handleConnectCloud()}
+            isDemoSession={isDemoSession}
+            onConnectCloud={handleOpenAuthModal}
+            onStartDemoSession={handleStartDemoSession}
             courses={courses}
             notes={notes}
             flashcards={flashcards}
@@ -2026,6 +2328,7 @@ export default function App() {
             draftPrompt={chatDraftPrompt}
             onConsumeDraftPrompt={() => setChatDraftPrompt(null)}
             isCloudConnected={isCloudConnected}
+            onStreamingChange={setIsChatStreaming}
             onSaveResponseAsNote={handleSaveAiResponseAsNote}
             onCreateFlashcardFromResponse={handleCreateFlashcardFromResponse}
           />
@@ -2101,9 +2404,19 @@ export default function App() {
         courses={courses}
         defaultCourseCode={uploadModalState.defaultCourseCode}
         isCloudConnected={isCloudConnected}
-        onConnectCloud={() => void handleConnectCloud()}
+        onConnectCloud={handleOpenAuthModal}
         onClose={() => setUploadModalState({ open: false })}
         onPublish={handlePublishNote}
+        onSendNotesToChat={handleSendUploadedNotesToChat}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthSuccess={(message) => pushToast(message, 'success')}
+        onAuthError={(message) => pushToast(message, 'error')}
+        onStartDemoSession={handleStartDemoSession}
+        demoActive={isDemoSession}
       />
 
       <DocumentReaderModal
@@ -2161,6 +2474,8 @@ export default function App() {
         onDeleteAssessment={handleDeleteAssessment}
         onAddToPlanner={handleAddTodo}
       />
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

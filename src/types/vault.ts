@@ -281,6 +281,31 @@ export function sanitizeId(raw: string, fallback = 'item'): string {
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
+const MIME_BY_EXTENSION: Record<string, string> = {
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  txt: 'text/plain',
+  log: 'text/plain',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  csv: 'text/csv',
+  json: 'application/json',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+};
+
+export function inferMimeType(fileName: string, rawMime?: string): string {
+  const trimmed = (rawMime || '').trim();
+  if (trimmed && trimmed !== 'application/octet-stream') {
+    return trimmed;
+  }
+  const ext = fileName.split('.').pop()?.toLowerCase() || '';
+  return MIME_BY_EXTENSION[ext] || trimmed || 'application/octet-stream';
+}
+
 export function normalizeCourseCode(raw: string): string {
   const cleaned = raw.trim().replace(/\s+/g, ' ').toUpperCase();
   return (cleaned || 'GENERAL').slice(0, VAULT_LIMITS.COURSE_CODE_MAX);

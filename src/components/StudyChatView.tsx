@@ -39,7 +39,7 @@ interface StudyChatViewProps {
   attachedNotes: ChatAttachment[];
   onAttachLibraryNote: (note: LectureNote) => void;
   onAttachCourseFolder: (courseCode: string) => void;
-  onAttachDeviceFiles: (files: FileList | File[]) => void;
+  onAttachDeviceFiles: (files: FileList | File[]) => Promise<void> | void;
   onRemoveAttachment: (id: string) => void;
   onClearAttachments: () => void;
   examCramMode: boolean;
@@ -55,6 +55,7 @@ interface StudyChatViewProps {
   draftPrompt?: string | null;
   onConsumeDraftPrompt?: () => void;
   isCloudConnected?: boolean;
+  onStreamingChange?: (streaming: boolean) => void;
   onSaveResponseAsNote?: (assistantText: string, attachments: ChatAttachment[]) => Promise<void> | void;
   onCreateFlashcardFromResponse?: (
     questionText: string,
@@ -92,12 +93,15 @@ export function StudyChatView({
   draftPrompt,
   onConsumeDraftPrompt,
   isCloudConnected = false,
+  onStreamingChange,
   onSaveResponseAsNote,
   onCreateFlashcardFromResponse,
 }: StudyChatViewProps) {
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
-  const [streamStatus, setStreamStatus] = useState('Connecting to AI tutor...');
+  const [streamStatus, setStreamStatus] = useState('Thinking...');
+  const [attachingFiles, setAttachingFiles] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
@@ -111,8 +115,29 @@ export function StudyChatView({
   const scrollBottomRef = useRef<HTMLDivElement | null>(null);
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const historyRef = useRef<HTMLDivElement | null>(null);
+  const dragCounterRef = useRef(0);
+
+  const cacheSessionIdRef = useRef<string>(
+    `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+  );
+  const cachedSignaturesRef = useRef<Map<string, string>>(new Map());
+  const prevActiveChatIdRef = useRef<string | null>(activeChatId);
 
   const lastSentDraftRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const prev = prevActiveChatIdRef.current;
+    prevActiveChatIdRef.current = activeChatId;
+    // Reset session cache when switching to a different existing chat or resetting from an active chat to New Chat
+    if ((activeChatId !== null && prev !== null && activeChatId !== prev) || (activeChatId === null && prev !== null)) {
+      cacheSessionIdRef.current = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      cachedSignaturesRef.current.clear();
+    }
+  }, [activeChatId]);
+
+  useEffect(() => {
+    onStreamingChange?.(streaming);
+  }, [streaming, onStreamingChange]);
 
   useEffect(() => {
     const trimmed = draftPrompt?.trim();
@@ -128,7 +153,7 @@ export function StudyChatView({
   }, [draftPrompt, onConsumeDraftPrompt]);
 
   useEffect(() => {
-    scrollBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    scrollBottomRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
   }, [messages, streaming]);
 
   useEffect(() => {
@@ -205,7 +230,7 @@ export function StudyChatView({
 
     const conversationHistory = [...messages, userMessage];
     onMessagesChange([...conversationHistory, assistantPlaceholder]);
-    setStreamStatus('Connecting to AI tutor...');
+    setStreamStatus('Thinking...');
     setStreaming(true);
 
     const controller = new AbortController();
@@ -225,7 +250,11 @@ export function StudyChatView({
         },
         controller.signal,
         (status) => setStreamStatus(status),
-        isMultiOrCram
+        isMultiOrCram,
+        {
+          sessionId: cacheSessionIdRef.current,
+          cachedSignatures: cachedSignaturesRef.current,
+        }
       );
 
       if (accumulatedAssistantText.trim()) {
@@ -264,8 +293,62 @@ export function StudyChatView({
 
   const handleNewChat = () => {
     if (streaming) handleStop();
+    cacheSessionIdRef.current = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    cachedSignaturesRef.current.clear();
     onNewChatSession();
     setError(null);
+  };
+
+  const processIncomingFiles = async (selected: File[]) => {
+    const allowedExts = new Set([
+      'pdf',
+      'docx',
+      'txt',
+      'md',
+      'markdown',
+      'csv',
+      'png',
+      'jpg',
+      'jpeg',
+      'webp',
+    ]);
+    const valid = selected.filter((f) => {
+      const ext = f.name.split('.').pop()?.toLowerCase() || '';
+      const mimeOk =
+        f.type.startsWith('image/') ||
+        f.type.startsWith('text/') ||
+        f.type === 'application/pdf' ||
+        f.type.includes('wordprocessingml');
+      return (
+        f.size > 0 &&
+        f.size <= VAULT_LIMITS.MAX_FILE_BYTES &&
+        (allowedExts.has(ext) || mimeOk)
+      );
+    });
+    const skippedOversized = selected.filter((f) => f.size > VAULT_LIMITS.MAX_FILE_BYTES).length;
+    const skippedEmpty = selected.filter((f) => f.size === 0).length;
+    const skippedUnsupported = selected.length - valid.length - skippedOversized - skippedEmpty;
+
+    if (skippedOversized > 0) {
+      setError(
+        `${skippedOversized} ${skippedOversized === 1 ? 'file was' : 'files were'} skipped because files must be ${Math.round(VAULT_LIMITS.MAX_FILE_BYTES / (1024 * 1024))} MB or smaller.`
+      );
+    } else if (skippedEmpty > 0) {
+      setError('Empty 0-byte files cannot be attached.');
+    } else if (skippedUnsupported > 0) {
+      setError('Only PDF, DOCX, TXT, MD, CSV, PNG, JPG, and WEBP files can be attached.');
+    } else {
+      setError(null);
+    }
+
+    if (valid.length > 0) {
+      setAttachingFiles(true);
+      try {
+        await onAttachDeviceFiles(valid);
+      } finally {
+        setAttachingFiles(false);
+      }
+    }
   };
 
   const handleInputChange = (value: string) => {
@@ -330,7 +413,43 @@ export function StudyChatView({
   };
 
   return (
-    <div className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-4 sm:py-6 flex flex-col h-[calc(100dvh-7rem)] md:h-[calc(100vh-4rem)]">
+    <div
+      onDragEnter={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragCounterRef.current += 1;
+        setDragActive(true);
+      }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+        if (dragCounterRef.current === 0) setDragActive(false);
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer?.files?.length) return;
+        e.preventDefault();
+        dragCounterRef.current = 0;
+        setDragActive(false);
+        void processIncomingFiles(Array.from(e.dataTransfer.files));
+      }}
+      className="relative max-w-5xl mx-auto w-full px-4 sm:px-6 py-4 sm:py-6 flex flex-col h-[calc(100dvh-7rem)] md:h-[calc(100vh-4rem)]"
+    >
+      {dragActive && (
+        <div className="absolute inset-3 z-40 rounded-2xl border-2 border-dashed border-blue-600 bg-blue-50/90 dark:bg-slate-900/90 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
+          <Paperclip className="w-7 h-7 text-blue-600 dark:text-blue-400" />
+          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Drop files to attach to AI Study Chat
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            PDF, DOCX, TXT, MD, PNG, JPG supported
+          </p>
+        </div>
+      )}
       {/* Chat Sub-Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -932,24 +1051,7 @@ export function StudyChatView({
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                  const selected = Array.from(e.target.files);
-                  const valid = selected.filter(
-                    (f) => f.size > 0 && f.size <= VAULT_LIMITS.MAX_FILE_BYTES
-                  );
-                  const skippedOversized = selected.filter(
-                    (f) => f.size > VAULT_LIMITS.MAX_FILE_BYTES
-                  ).length;
-                  const skippedEmpty = selected.filter((f) => f.size === 0).length;
-                  if (skippedOversized > 0) {
-                    setError(
-                      `${skippedOversized} ${skippedOversized === 1 ? 'file was' : 'files were'} skipped because files must be ${Math.round(VAULT_LIMITS.MAX_FILE_BYTES / (1024 * 1024))} MB or smaller.`
-                    );
-                  } else if (skippedEmpty > 0) {
-                    setError('Empty 0-byte files cannot be attached.');
-                  } else {
-                    setError(null);
-                  }
-                  if (valid.length > 0) onAttachDeviceFiles(valid);
+                  void processIncomingFiles(Array.from(e.target.files));
                   e.target.value = '';
                 }
               }}
@@ -957,11 +1059,16 @@ export function StudyChatView({
 
             <button
               type="button"
+              disabled={attachingFiles}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
             >
-              <Paperclip className="w-3.5 h-3.5" />
-              <span>+ Attach Note</span>
+              {attachingFiles ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400" />
+              ) : (
+                <Paperclip className="w-3.5 h-3.5" />
+              )}
+              <span>{attachingFiles ? 'Reading file...' : '+ Attach File'}</span>
             </button>
 
             <button
