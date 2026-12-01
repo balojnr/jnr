@@ -40,6 +40,7 @@ import {
   saveUserQuizResults,
   saveUserTodos,
 } from './lib/localStore';
+import { blobToBase64String, processFileForUpload } from './lib/fileProcessor';
 import { decodeCourseShareToken } from './lib/shareCourse';
 import {
   createCloudAssessment,
@@ -61,6 +62,7 @@ import {
   updateCloudAssessment,
   updateCloudNote,
   uploadCloudNoteFile,
+  withUploadTimeout,
 } from './lib/vaultService';
 import {
   computeNextSm2Schedule,
@@ -98,27 +100,6 @@ import { ToastContainer, type ToastItem } from './components/ToastContainer';
 import { UploadNoteModal } from './components/UploadNoteModal';
 
 type ActiveTab = 'library' | 'chat' | 'planner';
-
-const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log']);
-
-function isPlainTextFile(file: File): boolean {
-  if (file.type.startsWith('text/') || file.type === 'application/json') return true;
-  const ext = file.name.split('.').pop()?.toLowerCase() || '';
-  return TEXT_EXTENSIONS.has(ext);
-}
-
-function readBlobAsBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Unable to read file bytes.'));
-    reader.readAsDataURL(blob);
-  });
-}
 
 function generateId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 8);
@@ -947,8 +928,13 @@ export default function App() {
       title: string;
       topics: string[];
       contentText: string;
-      onProgress?: (pct: number) => void;
+      signal?: AbortSignal;
+      onMilestone?: (pct: number, status?: string) => void;
     }): Promise<LectureNote> => {
+      if (payload.signal?.aborted) {
+        throw new DOMException('Upload aborted', 'AbortError');
+      }
+
       const cleanCode = normalizeCourseCode(payload.courseCode);
       const now = Date.now();
       const noteId = generateId('note');
@@ -956,7 +942,6 @@ export default function App() {
       const resolvedMime = inferMimeType(payload.file.name, payload.file.type);
 
       await saveFileBlob(ownerId, noteId, payload.file, payload.contentText);
-      payload.onProgress?.(10);
 
       const existingCourse = courses.find(
         (c) => c.code.toUpperCase() === cleanCode.toUpperCase()
@@ -993,42 +978,60 @@ export default function App() {
       if (isCloudConnected && user) {
         setPendingCloudOps((c) => c + 1);
         try {
+          payload.onMilestone?.(80, 'Saving note to Firestore...');
+
           if (profileReadyUid !== user.uid) {
-            await ensureUserProfile(user);
+            await withUploadTimeout(
+              ensureUserProfile(user),
+              35_000,
+              'Verifying user profile'
+            );
             setProfileReadyUid(user.uid);
           }
+
+          if (payload.signal?.aborted) {
+            throw new DOMException('Upload aborted', 'AbortError');
+          }
+
           if (newCourse) {
-            await createCloudCourse(
-              user.uid,
-              newCourse.id,
-              newCourse.code,
-              newCourse.name,
-              newCourse.color
+            await withUploadTimeout(
+              createCloudCourse(
+                user.uid,
+                newCourse.id,
+                newCourse.code,
+                newCourse.name,
+                newCourse.color
+              ),
+              35_000,
+              'Creating course folder'
             );
           }
-          await createCloudNote(newNote, user.uid);
-          payload.onProgress?.(25);
+
+          await withUploadTimeout(
+            createCloudNote(newNote, user.uid),
+            35_000,
+            'Saving note to Firestore'
+          );
+
+          payload.onMilestone?.(88, 'Syncing file...');
           const syncResult = await uploadCloudNoteFile(
             user.uid,
             newNote,
             payload.file,
-            payload.onProgress
+            (pct) => payload.onMilestone?.(pct, 'Uploading file to Storage...'),
+            payload.signal
           );
-          if (syncResult === 'failed') {
-            pushToast('Note saved to your private Vault (text synced; file cached locally).', 'info');
-          } else {
-            pushToast('Note saved to your private Vault', 'success');
-          }
+
+          payload.onMilestone?.(100, 'Complete');
+          pushToast(
+            syncResult === 'failed'
+              ? 'Note saved to your private Vault (text synced across devices)'
+              : 'Note saved to your private Vault',
+            'success'
+          );
         } catch (cloudErr) {
-          console.warn('Cloud upload fallback to local vault:', cloudErr);
-          if (newCourse) {
-            setLocalCourses((prev) =>
-              [...prev, newCourse].sort((a, b) => a.code.localeCompare(b.code))
-            );
-          }
-          setLocalNotes((prev) => [newNote, ...prev]);
-          payload.onProgress?.(100);
-          pushToast('Note saved to your private Vault (local backup)', 'info');
+          console.error('Cloud upload failed:', cloudErr);
+          throw cloudErr;
         } finally {
           setPendingCloudOps((c) => Math.max(0, c - 1));
         }
@@ -1039,8 +1042,8 @@ export default function App() {
           );
         }
         setLocalNotes((prev) => [newNote, ...prev]);
-        payload.onProgress?.(100);
-        pushToast('Note saved to your private Vault', 'success');
+        payload.onMilestone?.(100, 'Saved locally');
+        pushToast('Note saved locally. Sign in with Google to sync across devices.', 'info');
       }
 
       return newNote;
@@ -1346,8 +1349,8 @@ export default function App() {
       if (needsBinaryFallback) {
         try {
           const blob = await resolveNoteBlob(activeUserId, isCloudConnected, note);
-          if (blob && blob.size <= 14 * 1024 * 1024) {
-            const base64Data = await readBlobAsBase64(blob);
+          if (blob && blob.size <= VAULT_LIMITS.MAX_FILE_BYTES) {
+            const base64Data = await blobToBase64String(blob);
             if (base64Data) {
               setChatAttachments((prev) =>
                 prev.map((a) => (a.id === note.id ? { ...a, base64Data } : a))
@@ -1410,17 +1413,11 @@ export default function App() {
   const handleAttachDeviceFiles = useCallback(async (files: FileList | File[]) => {
     const fileArray = Array.from(files);
     for (const file of fileArray) {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
       try {
+        const processed = await processFileForUpload(file, { signal: controller.signal });
         const attId = generateId('device');
-        const resolvedMime = inferMimeType(file.name, file.type);
-        let contentText: string | undefined;
-        let base64Data: string | undefined;
-
-        if (isPlainTextFile(file)) {
-          contentText = await file.text();
-        } else {
-          base64Data = await readBlobAsBase64(file);
-        }
 
         setChatAttachments((prev) => [
           ...prev,
@@ -1428,17 +1425,25 @@ export default function App() {
             id: attId,
             title: file.name.replace(/\.[^/.]+$/, '') || file.name,
             courseCode: 'Uploaded',
-            fileName: file.name,
-            mimeType: resolvedMime,
-            fileSize: file.size,
-            contentText,
-            base64Data,
+            fileName: processed.file.name,
+            mimeType: processed.mimeType,
+            fileSize: processed.file.size,
+            contentText: processed.contentText,
+            base64Data: processed.base64Data,
             source: 'device',
           },
         ]);
       } catch (err) {
         console.warn('Attach device file warning:', err);
-        setAuthError(`Could not read "${file.name}". Please check the file and try again.`);
+        const reason =
+          err instanceof DOMException && err.name === 'AbortError'
+            ? `Processing "${file.name}" timed out after 35 seconds.`
+            : err instanceof Error
+            ? err.message
+            : `Could not read "${file.name}". Please check the file and try again.`;
+        setAuthError(reason);
+      } finally {
+        window.clearTimeout(timeoutId);
       }
     }
   }, []);

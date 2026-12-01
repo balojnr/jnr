@@ -17,9 +17,9 @@ import {
   getBlob as getStorageBlob,
   getDownloadURL,
   ref as storageRef,
-  uploadBytes,
+  uploadBytesResumable,
 } from 'firebase/storage';
-import { db, handleFirestoreError, OperationType, storage } from './firebase';
+import { db, firebaseApp, handleFirestoreError, OperationType, storage } from './firebase';
 import { getFileBlob, saveFileBlob } from './localStore';
 import {
   type ChatAttachment,
@@ -209,83 +209,182 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
   return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
 }
 
+export function withUploadTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = 35_000,
+  label = 'Upload request'
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export async function uploadCloudNoteFile(
   ownerId: string,
   note: LectureNote,
   file: Blob,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal
 ): Promise<'chunks' | 'storage' | 'failed'> {
   const safeUid = sanitizeId(ownerId);
   const safeId = sanitizeId(note.id);
   const safeName = (note.fileName || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
-  const objectPath = `users/${safeUid}/notes/${safeId}/${safeName}`;
+  const objectPath = `users/${safeUid}/uploads/${safeId}/${safeName}`;
 
-  // 1. Primary path for files up to ~12 MB: fast parallel Firestore binary chunks so
-  // files open immediately on any device without waiting on Storage timeouts.
-  try {
-    onProgress?.(10);
-    const base64 = await blobToBase64(file);
-    if (base64) {
-      const totalChunks = Math.ceil(base64.length / FILE_CHUNK_CHAR_SIZE);
-      if (totalChunks <= MAX_FILE_CHUNKS) {
-        onProgress?.(20);
-        const indices = Array.from({ length: totalChunks }, (_, idx) => idx);
-        let uploadedChunks = 0;
-        for (let b = 0; b < indices.length; b += 4) {
-          const batch = indices.slice(b, b + 4);
-          await Promise.all(
-            batch.map((i) => {
-              const slice = base64.slice(i * FILE_CHUNK_CHAR_SIZE, (i + 1) * FILE_CHUNK_CHAR_SIZE);
-              const chunkId = sanitizeId(`chunk_${String(i).padStart(3, '0')}`);
-              return setDoc(doc(db, 'users', safeUid, 'notes', safeId, 'chunks', chunkId), {
-                ownerId: safeUid,
-                noteId: safeId,
-                index: i,
-                data: slice,
-                createdAt: serverTimestamp(),
-              });
-            })
-          );
-          uploadedChunks += batch.length;
-          const pct = Math.min(95, 20 + Math.round((uploadedChunks / totalChunks) * 75));
-          onProgress?.(pct);
-        }
+  if (signal?.aborted) return 'failed';
 
-        await updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
-          fileChunkCount: totalChunks,
-          updatedAt: serverTimestamp(),
-        });
-        onProgress?.(100);
-        return 'chunks';
-      }
-    }
-  } catch (error) {
-    console.warn('Cloud chunk upload warning, trying Storage fallback:', error);
-  }
-
-  // 2. Fallback for oversized files (>12 MB): Firebase Storage
-  try {
-    onProgress?.(50);
-    const fileRef = storageRef(storage, objectPath);
-    await Promise.race([
-      uploadBytes(fileRef, file, {
+  // 1. Upload to Firebase Storage under users/{uid}/uploads/... when Storage bucket is configured
+  const storageBucket = firebaseApp.options.storageBucket?.trim();
+  if (storageBucket) {
+    try {
+      onProgress?.(78);
+      const fileRef = storageRef(storage, objectPath);
+      const task = uploadBytesResumable(fileRef, file, {
         contentType: note.mimeType || 'application/octet-stream',
-      }),
-      new Promise<never>((_, reject) =>
-        window.setTimeout(() => reject(new Error('Storage upload timeout')), 8000)
-      ),
-    ]);
+      });
 
-    await updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
-      storagePath: objectPath.slice(0, 500),
-      updatedAt: serverTimestamp(),
-    });
-    onProgress?.(100);
-    return 'storage';
-  } catch (error) {
-    console.warn('Cloud file sync warning:', error);
-    return 'failed';
+      await new Promise<void>((resolve, reject) => {
+        let lastBytes = -1;
+        let stallTimer: number | null = null;
+
+        const cancelTask = () => {
+          try {
+            task.cancel();
+          } catch {
+            // Ignore cancel errors
+          }
+        };
+
+        const cleanup = () => {
+          if (stallTimer !== null) window.clearTimeout(stallTimer);
+          window.clearTimeout(maxTimer);
+          signal?.removeEventListener('abort', onAbort);
+        };
+
+        const onAbort = () => {
+          cleanup();
+          cancelTask();
+          reject(new DOMException('Storage upload aborted', 'AbortError'));
+        };
+
+        const maxTimer = window.setTimeout(() => {
+          cleanup();
+          cancelTask();
+          reject(new Error('Firebase Storage upload timed out (35s).'));
+        }, 35_000);
+
+        const resetStallTimer = () => {
+          if (stallTimer !== null) window.clearTimeout(stallTimer);
+          stallTimer = window.setTimeout(() => {
+            cleanup();
+            cancelTask();
+            reject(new Error('Firebase Storage upload stalled.'));
+          }, 10_000);
+        };
+
+        signal?.addEventListener('abort', onAbort, { once: true });
+        resetStallTimer();
+
+        task.on(
+          'state_changed',
+          (snapshot) => {
+            if (snapshot.bytesTransferred > lastBytes) {
+              lastBytes = snapshot.bytesTransferred;
+              resetStallTimer();
+            }
+            if (snapshot.totalBytes > 0) {
+              const pct = Math.min(
+                95,
+                75 + Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 20)
+              );
+              onProgress?.(pct);
+            }
+          },
+          (err) => {
+            cleanup();
+            reject(err);
+          },
+          () => {
+            cleanup();
+            resolve();
+          }
+        );
+      });
+
+      await withUploadTimeout(
+        updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+          storagePath: objectPath.slice(0, 500),
+          updatedAt: serverTimestamp(),
+        }),
+        15_000,
+        'Updating note storage path'
+      );
+      onProgress?.(100);
+      return 'storage';
+    } catch (error) {
+      console.warn('Firebase Storage unavailable/CORS fallback to Firestore text:', error);
+    }
   }
+
+  // 2. Compact Firestore binary chunk fallback ONLY for lightweight files (<= 2.5 MB, e.g. compressed photos)
+  if (file.size <= 2.5 * 1024 * 1024 && !signal?.aborted) {
+    try {
+      const base64 = await blobToBase64(file);
+      if (base64) {
+        const totalChunks = Math.ceil(base64.length / FILE_CHUNK_CHAR_SIZE);
+        if (totalChunks <= MAX_FILE_CHUNKS) {
+          const indices = Array.from({ length: totalChunks }, (_, idx) => idx);
+          await withUploadTimeout(
+            Promise.all(
+              indices.map((i) => {
+                const slice = base64.slice(
+                  i * FILE_CHUNK_CHAR_SIZE,
+                  (i + 1) * FILE_CHUNK_CHAR_SIZE
+                );
+                const chunkId = sanitizeId(`chunk_${String(i).padStart(3, '0')}`);
+                return setDoc(doc(db, 'users', safeUid, 'notes', safeId, 'chunks', chunkId), {
+                  ownerId: safeUid,
+                  noteId: safeId,
+                  index: i,
+                  data: slice,
+                  createdAt: serverTimestamp(),
+                });
+              })
+            ),
+            20_000,
+            'Saving compact file chunks'
+          );
+
+          await withUploadTimeout(
+            updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+              fileChunkCount: totalChunks,
+              updatedAt: serverTimestamp(),
+            }),
+            15_000,
+            'Updating note chunk count'
+          );
+          onProgress?.(100);
+          return 'chunks';
+        }
+      }
+    } catch (error) {
+      console.warn('Firestore chunk fallback skipped; keeping Firestore text storage:', error);
+    }
+  }
+
+  return 'failed';
 }
 
 export async function downloadCloudNoteFile(
@@ -671,15 +770,25 @@ export async function deleteCloudAssessment(ownerId: string, assessmentId: strin
   }
 }
 
-const API_TIMEOUT_MS = 65_000;
+const API_TIMEOUT_MS = 35_000;
 
 async function fetchJsonPost<T>(
   url: string,
   payload: unknown,
-  fallbackError: string
+  fallbackError: string,
+  externalSignal?: AbortSignal
 ): Promise<T> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
 
   try {
     const response = await fetch(url, {
@@ -715,22 +824,31 @@ async function fetchJsonPost<T>(
     return data;
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
-      throw new Error('Request timed out while waiting for AI response. Please try again.');
+      throw new Error('Request timed out after 35 seconds. Please check your connection and try again.');
     }
     throw error;
   } finally {
     window.clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
-export async function extractNoteViaApi(payload: {
-  fileName: string;
-  mimeType: string;
-  title?: string;
-  contentText?: string;
-  base64Data?: string;
-}): Promise<ExtractResponse> {
-  return fetchJsonPost<ExtractResponse>('/api/extract', payload, 'Failed to process note');
+export async function extractNoteViaApi(
+  payload: {
+    fileName: string;
+    mimeType: string;
+    title?: string;
+    contentText?: string;
+    base64Data?: string;
+  },
+  signal?: AbortSignal
+): Promise<ExtractResponse> {
+  return fetchJsonPost<ExtractResponse>(
+    '/api/extract',
+    payload,
+    'Failed to process note',
+    signal
+  );
 }
 
 export async function generateQuizViaApi(payload: {

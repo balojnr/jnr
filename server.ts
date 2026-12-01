@@ -665,7 +665,46 @@ function inferServerMimeType(fileName: string, rawMime?: string): string {
   return SERVER_MIME_BY_EXTENSION[ext] || 'application/octet-stream';
 }
 
-type GeminiPart = { text: string } | { inlineData: { mimeType: string; data: string } };
+type GeminiPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } }
+  | { fileData: { fileUri: string; mimeType: string } };
+
+const INLINE_BASE64_THRESHOLD = 18_500_000; // ~13.8 MB raw -> safely under Gemini's 20 MB inline limit
+
+async function buildGeminiBinaryPart(
+  mimeType: string,
+  base64Data: string,
+  fileName?: string
+): Promise<GeminiPart> {
+  if (base64Data.length <= INLINE_BASE64_THRESHOLD) {
+    return {
+      inlineData: {
+        mimeType,
+        data: base64Data,
+      },
+    };
+  }
+  const ai = getGenAIClient();
+  const bytes = Buffer.from(base64Data, 'base64');
+  const blob = new Blob([bytes], { type: mimeType });
+  const uploaded = await ai.files.upload({
+    file: blob,
+    config: {
+      mimeType,
+      displayName: (fileName || 'lecture-file').slice(0, 120),
+    },
+  });
+  if (!uploaded.uri) {
+    throw new Error('Failed to obtain uploaded Gemini file URI.');
+  }
+  return {
+    fileData: {
+      fileUri: uploaded.uri,
+      mimeType: uploaded.mimeType || mimeType,
+    },
+  };
+}
 
 interface CachedSessionAttachments {
   updatedAt: number;
@@ -735,13 +774,10 @@ async function buildSingleAttachmentParts(
       }
     }
 
+    const safeBinaryMime =
+      resolvedMime === 'application/octet-stream' ? 'application/pdf' : resolvedMime;
     parts.push({ text: header });
-    parts.push({
-      inlineData: {
-        mimeType: resolvedMime === 'application/octet-stream' ? 'application/pdf' : resolvedMime,
-        data: att.base64Data,
-      },
-    });
+    parts.push(await buildGeminiBinaryPart(safeBinaryMime, att.base64Data, att.fileName));
   } else {
     parts.push({ text: header });
   }
@@ -834,13 +870,9 @@ async function buildSingleNoteParts(
   }
 
   if (!isDocx && note.base64Data && note.base64Data.trim()) {
+    const safeMime = mimeType === 'application/octet-stream' ? 'application/pdf' : mimeType;
     return [
-      {
-        inlineData: {
-          mimeType: mimeType === 'application/octet-stream' ? 'application/pdf' : mimeType,
-          data: note.base64Data,
-        },
-      },
+      await buildGeminiBinaryPart(safeMime, note.base64Data, fileName),
       {
         text: `${promptText}\n\n[Course: ${note.courseCode || 'General'} | Lecture: "${note.title || fileName}"]`,
       },
@@ -857,7 +889,7 @@ async function buildSingleNoteParts(
 async function startServer() {
   const app = express();
 
-  app.use(express.json({ limit: '30mb' }));
+  app.use(express.json({ limit: '150mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -973,15 +1005,8 @@ async function startServer() {
           '- contentText: Faithful, cleanly formatted readable transcription of the lecture content (headings, bullet lists, formulas preserved, up to 35,000 chars).',
         ].join('\n');
 
-        const parts = [
-          {
-            inlineData: {
-              mimeType: safeInlineMime,
-              data: base64Data,
-            },
-          },
-          { text: prompt },
-        ];
+        const binaryPart = await buildGeminiBinaryPart(safeInlineMime, base64Data, fileName);
+        const parts: GeminiPart[] = [binaryPart, { text: prompt }];
 
         const response = await runWithGeminiRetryAndFallback((model, disableThinking) =>
           ai.models.generateContent({
@@ -1608,7 +1633,7 @@ async function startServer() {
       let attachedOnce = false;
 
       const contents = recentMessages.map((msg) => {
-        const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+        const parts: GeminiPart[] = [];
         if (!attachedOnce && msg.role === 'user' && attachmentParts.length > 0) {
           parts.push(...attachmentParts);
           attachedOnce = true;

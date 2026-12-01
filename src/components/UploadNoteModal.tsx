@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDropzone, type FileRejection } from 'react-dropzone';
 import { FileText, Loader2, MessageSquareText, Upload, X } from 'lucide-react';
+import { processFileForUpload } from '../lib/fileProcessor';
 import { extractNoteViaApi } from '../lib/vaultService';
 import {
   formatBytes,
-  inferMimeType,
   normalizeCourseCode,
   VAULT_LIMITS,
   type CourseFolder,
@@ -24,12 +24,12 @@ interface UploadNoteModalProps {
     title: string;
     topics: string[];
     contentText: string;
-    onProgress?: (pct: number) => void;
+    signal?: AbortSignal;
+    onMilestone?: (pct: number, status?: string) => void;
   }) => Promise<LectureNote>;
   onSendNotesToChat?: (notes: LectureNote[]) => void;
 }
 
-const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log']);
 const ALLOWED_EXTENSIONS = new Set([
   'pdf',
   'docx',
@@ -42,25 +42,6 @@ const ALLOWED_EXTENSIONS = new Set([
   'jpeg',
   'webp',
 ]);
-
-function isPlainTextFile(file: File): boolean {
-  if (file.type.startsWith('text/') || file.type === 'application/json') return true;
-  const ext = file.name.split('.').pop()?.toLowerCase() || '';
-  return TEXT_EXTENSIONS.has(ext);
-}
-
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Failed to read file.'));
-    reader.readAsDataURL(file);
-  });
-}
 
 export function UploadNoteModal({
   open,
@@ -82,6 +63,7 @@ export function UploadNoteModal({
   const [statusText, setStatusText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -134,7 +116,7 @@ export function UploadNoteModal({
           rescued.push(candidate);
         } else if (!rejectedMsg) {
           rejectedMsg =
-            rej.errors[0]?.message || 'Unsupported file type or file exceeds 20 MB.';
+            rej.errors[0]?.message || 'Unsupported file type or file exceeds 10 MB.';
         }
       }
 
@@ -170,6 +152,11 @@ export function UploadNoteModal({
     setSelectedFiles((prev) => prev.filter((_, i) => i !== idx));
   };
 
+  const cancelActiveUpload = () => {
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+  };
+
   const runPublish = async (sendToChatAfter: boolean) => {
     const cleanCode = normalizeCourseCode(courseCode);
     if (!cleanCode) {
@@ -190,20 +177,51 @@ export function UploadNoteModal({
       const file = new File([cleanBody || finalTitle], `${safeFileSlug}.md`, {
         type: 'text/markdown',
       });
+
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
+
       setPublishing(true);
-      setUploadProgress(25);
+      setUploadProgress(10);
+      setStatusText('Preparing note...');
       setError(null);
       try {
+        setUploadProgress(40);
+        setStatusText('Indexing note...');
+        let extractedTitle = finalTitle;
+        let extractedTopics: string[] = [];
+        try {
+          setUploadProgress(75);
+          const extracted = await extractNoteViaApi(
+            {
+              fileName: file.name,
+              mimeType: 'text/markdown',
+              title: cleanTitle || undefined,
+              contentText: cleanBody,
+            },
+            controller.signal
+          );
+          extractedTitle = cleanTitle || extracted.title || finalTitle;
+          extractedTopics = extracted.topics || [];
+        } catch (aiErr) {
+          if (aiErr instanceof DOMException && aiErr.name === 'AbortError') throw aiErr;
+        }
+
         setStatusText(
-          isCloudConnected ? 'Saving & syncing to your devices...' : 'Saving to Library...'
+          isCloudConnected ? 'Saving to your cloud Vault...' : 'Saving locally...'
         );
         const savedNote = await onPublish({
           file,
           courseCode: cleanCode,
-          title: finalTitle,
-          topics: [],
+          title: extractedTitle,
+          topics: extractedTopics,
           contentText: cleanBody,
-          onProgress: (pct) => setUploadProgress(Math.max(25, pct)),
+          signal: controller.signal,
+          onMilestone: (pct, msg) => {
+            setUploadProgress((prev) => Math.max(prev, pct));
+            if (msg) setStatusText(msg);
+          },
         });
         setUploadProgress(100);
         onClose();
@@ -211,8 +229,16 @@ export function UploadNoteModal({
           onSendNotesToChat?.([savedNote]);
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to save note.');
+        const msg =
+          err instanceof DOMException && err.name === 'AbortError'
+            ? 'Upload timed out after 35 seconds. Please check your connection and try again.'
+            : err instanceof Error
+            ? err.message
+            : 'Unable to save note.';
+        setError(msg);
       } finally {
+        window.clearTimeout(timeoutId);
+        activeAbortRef.current = null;
         setPublishing(false);
         setStatusText('');
         setUploadProgress(0);
@@ -231,8 +257,14 @@ export function UploadNoteModal({
       return;
     }
 
+    const oversizedFile = selectedFiles.find((f) => f.size > VAULT_LIMITS.MAX_FILE_BYTES);
+    if (oversizedFile) {
+      setError(`"${oversizedFile.name}" exceeds the 10 MB limit. Please choose a file under 10 MB.`);
+      return;
+    }
+
     setPublishing(true);
-    setUploadProgress(4);
+    setUploadProgress(10);
     setError(null);
 
     const savedNotes: LectureNote[] = [];
@@ -240,79 +272,72 @@ export function UploadNoteModal({
     try {
       const total = selectedFiles.length;
       for (let i = 0; i < total; i++) {
-        const file = selectedFiles[i];
-        const fileSliceStart = Math.round((i / total) * 100);
-        const fileSliceSpan = 100 / total;
-        const setFileStageProgress = (localPct: number) => {
-          const overall = Math.min(
-            99,
-            Math.round(fileSliceStart + (localPct / 100) * fileSliceSpan)
-          );
-          setUploadProgress((prev) => Math.max(prev, overall));
-        };
+        const rawFile = selectedFiles[i];
+        const fileController = new AbortController();
+        activeAbortRef.current = fileController;
+        const fileTimeoutId = window.setTimeout(() => fileController.abort(), 35_000);
 
         const prefix = total > 1 ? `(${i + 1}/${total}) ` : '';
-        setStatusText(`${prefix}Reading ${file.name}...`);
-        setFileStageProgress(12);
-
-        let contentText: string | undefined;
-        let base64Data: string | undefined;
-
-        if (isPlainTextFile(file)) {
-          contentText = await file.text();
-          if (!contentText.trim()) {
-            throw new Error(`"${file.name}" contains no readable text.`);
-          }
-        } else {
-          base64Data = await readFileAsBase64(file);
-        }
-
-        setFileStageProgress(30);
-        setStatusText(`${prefix}Extracting text & topics...`);
-
-        const customSingleTitle = total === 1 ? title.trim() : '';
-        let extractedTitle =
-          customSingleTitle || file.name.replace(/\.[^/.]+$/, '') || 'Lecture Note';
-        let extractedTopics: string[] = [];
-        let extractedBody = contentText || '';
-        const resolvedMime = inferMimeType(file.name, file.type);
+        const sliceStart = Math.round((i / total) * 100);
+        const sliceSpan = 100 / total;
+        const setRealMilestone = (localPct: number, label: string) => {
+          const overall = Math.min(100, Math.round(sliceStart + (localPct / 100) * sliceSpan));
+          setUploadProgress((prev) => Math.max(prev, overall));
+          setStatusText(`${prefix}${label}`);
+        };
 
         try {
-          const extracted = await extractNoteViaApi({
-            fileName: file.name,
-            mimeType: resolvedMime,
-            title: customSingleTitle || undefined,
-            contentText,
-            base64Data,
+          // 10% -> 40%: Real client-side file read + image canvas compression or PDF/DOCX/TXT extraction
+          const processed = await processFileForUpload(rawFile, {
+            signal: fileController.signal,
+            onMilestone: (pct, label) => setRealMilestone(pct, label),
           });
-          extractedTitle = customSingleTitle || extracted.title || extractedTitle;
-          extractedTopics = extracted.topics || [];
-          extractedBody = extracted.contentText || contentText || '';
-        } catch {
-          if (!extractedBody.trim()) {
-            extractedBody = `Original file "${file.name}" saved in your private Vault. Open Original File to view it, or ask AI Study Chat to analyze it directly.`;
-          }
+
+          setRealMilestone(40, `Extracted ${processed.file.name}`);
+
+          const customSingleTitle = total === 1 ? title.trim() : '';
+          let finalTitle =
+            customSingleTitle || rawFile.name.replace(/\.[^/.]+$/, '') || 'Lecture Note';
+          let finalTopics: string[] = [];
+          let finalBody = processed.contentText || '';
+
+          // 75%: AI processing (text-only for PDF/DOCX/TXT, <500KB JPEG for images)
+          setRealMilestone(75, 'Processing with AI & saving...');
+
+          const extracted = await extractNoteViaApi(
+            {
+              fileName: processed.file.name,
+              mimeType: processed.mimeType,
+              title: customSingleTitle || undefined,
+              contentText: processed.contentText,
+              base64Data: processed.base64Data,
+            },
+            fileController.signal
+          );
+
+          finalTitle = customSingleTitle || extracted.title || finalTitle;
+          finalTopics = extracted.topics || [];
+          finalBody = extracted.contentText || finalBody || `Saved "${processed.file.name}".`;
+
+          const saved = await onPublish({
+            file: processed.file,
+            courseCode: cleanCode,
+            title: finalTitle,
+            topics: finalTopics,
+            contentText: finalBody,
+            signal: fileController.signal,
+            onMilestone: (pct, msg) => {
+              if (pct >= 75) {
+                setRealMilestone(pct, msg || 'Saving note...');
+              }
+            },
+          });
+          savedNotes.push(saved);
+          setRealMilestone(100, 'Saved');
+        } finally {
+          window.clearTimeout(fileTimeoutId);
+          activeAbortRef.current = null;
         }
-
-        setFileStageProgress(58);
-        setStatusText(
-          isCloudConnected
-            ? `${prefix}Syncing across your devices...`
-            : `${prefix}Saving to Library...`
-        );
-
-        const saved = await onPublish({
-          file,
-          courseCode: cleanCode,
-          title: extractedTitle,
-          topics: extractedTopics,
-          contentText: extractedBody,
-          onProgress: (cloudPct) => {
-            setFileStageProgress(58 + Math.round((cloudPct / 100) * 40));
-          },
-        });
-        savedNotes.push(saved);
-        setFileStageProgress(100);
       }
 
       setUploadProgress(100);
@@ -321,8 +346,15 @@ export function UploadNoteModal({
         onSendNotesToChat?.(savedNotes);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to upload lecture note.');
+      const msg =
+        err instanceof DOMException && err.name === 'AbortError'
+          ? 'Upload timed out after 35 seconds or was canceled. Please check your connection and try again.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to upload lecture note.';
+      setError(msg);
     } finally {
+      activeAbortRef.current = null;
       setPublishing(false);
       setStatusText('');
       setUploadProgress(0);
@@ -367,7 +399,7 @@ export function UploadNoteModal({
           {!isCloudConnected && onConnectCloud && (
             <div className="px-3.5 py-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-900/60 flex items-center justify-between gap-3">
               <span className="text-xs text-blue-900 dark:text-blue-200">
-                Sign in first if you also want this note synced to your phone and laptop.
+                Note saves to this device. Sign in with Google to sync across devices.
               </span>
               <button
                 type="button"
@@ -428,7 +460,7 @@ export function UploadNoteModal({
                     : 'Drop PDF, Word doc, text, or board photos'}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Supports multi-file upload: PDF, DOCX, TXT, MD, PNG, JPG up to 20 MB each
+                  Supports multi-file upload: PDF, DOCX, TXT, MD, PNG, JPG up to 10 MB each
                 </p>
               </div>
 
@@ -573,9 +605,11 @@ export function UploadNoteModal({
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
             <button
               type="button"
-              disabled={publishing}
-              onClick={onClose}
-              className="px-3.5 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              onClick={() => {
+                if (publishing) cancelActiveUpload();
+                else onClose();
+              }}
+              className="px-3.5 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
             >
               Cancel
             </button>

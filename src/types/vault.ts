@@ -19,7 +19,7 @@ export const VAULT_LIMITS = {
   FLASHCARD_FRONT_MAX: 1000,
   FLASHCARD_BACK_MAX: 4000,
   ASSESSMENT_TITLE_MAX: 120,
-  MAX_FILE_BYTES: 20 * 1024 * 1024, // 20 MB per file
+  MAX_FILE_BYTES: 10 * 1024 * 1024, // 10 MB per file
 } as const;
 
 export type ContentVisibility = 'private' | 'study_group';
