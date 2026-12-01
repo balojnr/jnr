@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDropzone, type FileRejection } from 'react-dropzone';
 import { FileText, Loader2, MessageSquareText, Upload, X } from 'lucide-react';
+import { formatExactError } from '../lib/firebase';
 import { processFileForUpload } from '../lib/fileProcessor';
 import { extractNoteViaApi } from '../lib/vaultService';
 import {
@@ -232,9 +233,7 @@ export function UploadNoteModal({
         const msg =
           err instanceof DOMException && err.name === 'AbortError'
             ? 'Upload timed out after 35 seconds. Please check your connection and try again.'
-            : err instanceof Error
-            ? err.message
-            : 'Unable to save note.';
+            : formatExactError(err) || 'Unable to save note.';
         setError(msg);
       } finally {
         window.clearTimeout(timeoutId);
@@ -304,20 +303,28 @@ export function UploadNoteModal({
           // 75%: AI processing (text-only for PDF/DOCX/TXT, <500KB JPEG for images)
           setRealMilestone(75, 'Processing with AI & saving...');
 
-          const extracted = await extractNoteViaApi(
-            {
-              fileName: processed.file.name,
-              mimeType: processed.mimeType,
-              title: customSingleTitle || undefined,
-              contentText: processed.contentText,
-              base64Data: processed.base64Data,
-            },
-            fileController.signal
-          );
+          try {
+            const extracted = await extractNoteViaApi(
+              {
+                fileName: processed.file.name,
+                mimeType: processed.mimeType,
+                title: customSingleTitle || undefined,
+                contentText: processed.contentText,
+                base64Data: processed.base64Data,
+              },
+              fileController.signal
+            );
 
-          finalTitle = customSingleTitle || extracted.title || finalTitle;
-          finalTopics = extracted.topics || [];
-          finalBody = extracted.contentText || finalBody || `Saved "${processed.file.name}".`;
+            finalTitle = customSingleTitle || extracted.title || finalTitle;
+            finalTopics = extracted.topics || [];
+            finalBody = extracted.contentText || finalBody || `Saved "${processed.file.name}".`;
+          } catch (aiErr) {
+            if (aiErr instanceof DOMException && aiErr.name === 'AbortError') throw aiErr;
+            if (!processed.contentText || processed.contentText.trim().length < 20) {
+              throw aiErr;
+            }
+            // Already extracted readable text locally; continue saving cleanly
+          }
 
           const saved = await onPublish({
             file: processed.file,
@@ -349,9 +356,7 @@ export function UploadNoteModal({
       const msg =
         err instanceof DOMException && err.name === 'AbortError'
           ? 'Upload timed out after 35 seconds or was canceled. Please check your connection and try again.'
-          : err instanceof Error
-          ? err.message
-          : 'Unable to upload lecture note.';
+          : formatExactError(err) || 'Unable to upload lecture note.';
       setError(msg);
     } finally {
       activeAbortRef.current = null;
@@ -378,8 +383,14 @@ export function UploadNoteModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="upload-note-title"
+      onClick={() => {
+        if (!publishing) onClose();
+      }}
     >
-      <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden"
+      >
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
           <h2 id="upload-note-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
             Upload Lecture Note
@@ -555,7 +566,7 @@ export function UploadNoteModal({
             )}
           </div>
 
-          {selectedFiles.length <= 1 && (
+          {(mode === 'write' || selectedFiles.length <= 1) && (
             <div>
               <label
                 htmlFor="note-title-field"
@@ -596,9 +607,16 @@ export function UploadNoteModal({
           {error && (
             <div
               role="alert"
-              className="px-3.5 py-2.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300"
+              className="px-3.5 py-2.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2"
             >
-              {error}
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
             </div>
           )}
 

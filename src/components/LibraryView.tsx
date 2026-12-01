@@ -22,6 +22,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatExactError } from '../lib/firebase';
 import { resolveNoteBlob } from '../lib/vaultService';
 import { buildCourseShareUrl } from '../lib/shareCourse';
 import {
@@ -188,21 +189,21 @@ export function LibraryView({
     setActionError(null);
     try {
       const resolvedBlob = await resolveNoteBlob(storageUserId, isCloudConnected, note);
+      const baseName = (note.fileName || note.title || 'note').replace(/\.[^/.]+$/, '');
       const blob =
         resolvedBlob ||
         new Blob([note.contentText || note.title], { type: 'text/markdown;charset=utf-8' });
+      const downloadName = resolvedBlob ? note.fileName || `${baseName}.txt` : `${baseName}.md`;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = note.fileName || `${note.title}.txt`;
+      anchor.download = downloadName;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Unable to download this file right now.'
-      );
+      setActionError(formatExactError(err) || 'Unable to download this file right now.');
     }
   };
 
@@ -229,7 +230,7 @@ export function LibraryView({
       }, 2600);
     } catch (err) {
       setActionError(
-        err instanceof Error ? err.message : 'Unable to generate a share link for this course.'
+        formatExactError(err) || 'Unable to generate a share link for this course.'
       );
     }
   };
@@ -632,7 +633,15 @@ export function LibraryView({
                   return (
                     <div
                       key={course.id}
+                      role="button"
+                      tabIndex={0}
                       onClick={() => onFilterChange(course.code)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onFilterChange(course.code);
+                        }
+                      }}
                       className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 rounded-xl p-4 space-y-3 cursor-pointer transition-colors"
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -868,9 +877,7 @@ export function LibraryView({
                                 setActionError(null);
                                 void Promise.resolve(onDeleteNote(note)).catch((err) => {
                                   setActionError(
-                                    err instanceof Error
-                                      ? err.message
-                                      : 'Unable to delete this note right now.'
+                                    formatExactError(err) || 'Unable to delete this note right now.'
                                   );
                                 });
                               }}

@@ -5,6 +5,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   query,
   serverTimestamp,
@@ -19,7 +20,14 @@ import {
   ref as storageRef,
   uploadBytesResumable,
 } from 'firebase/storage';
-import { db, firebaseApp, handleFirestoreError, OperationType, storage } from './firebase';
+import {
+  db,
+  firebaseApp,
+  handleFirestoreError,
+  isFirestoreUnavailableError,
+  OperationType,
+  storage,
+} from './firebase';
 import { getFileBlob, saveFileBlob } from './localStore';
 import {
   type ChatAttachment,
@@ -56,26 +64,47 @@ export async function ensureUserProfile(user: User): Promise<void> {
   const photoURL = (user.photoURL || '').slice(0, VAULT_LIMITS.PHOTO_URL_MAX);
 
   try {
-    let exists = false;
+    let snap = null;
     try {
-      const snap = await getDoc(ref);
-      exists = snap.exists();
-    } catch {
-      exists = false;
+      snap = await getDocFromServer(ref);
+    } catch (readErr) {
+      if (!isFirestoreUnavailableError(readErr)) {
+        throw readErr;
+      }
+      try {
+        snap = await getDoc(ref);
+      } catch {
+        snap = null;
+      }
     }
 
-    const payload: Record<string, unknown> = {
-      uid: user.uid,
+    if (!snap || !snap.exists()) {
+      await setDoc(
+        ref,
+        {
+          uid: user.uid,
+          email,
+          displayName,
+          photoURL,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return;
+    }
+
+    const existingData = snap.data();
+    const updatePayload: Record<string, unknown> = {
       email,
       displayName,
       photoURL,
       updatedAt: serverTimestamp(),
     };
-    if (!exists) {
-      payload.createdAt = serverTimestamp();
+    if (!existingData?.createdAt) {
+      updatePayload.createdAt = serverTimestamp();
     }
-
-    await setDoc(ref, payload, { merge: true });
+    await updateDoc(ref, updatePayload);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -527,18 +556,35 @@ export async function saveCloudChatSession(
   const title = (session.title.trim() || 'Study Chat').slice(0, VAULT_LIMITS.TITLE_MAX);
 
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        ownerId: safeUid,
-        visibility: session.visibility || 'private',
-        title,
-        examCramMode: Boolean(session.examCramMode),
-        attachmentNoteIds: sanitizedAttachmentIds,
-        messages: sanitizedMessages,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    let snap = null;
+    try {
+      snap = await getDocFromServer(ref);
+    } catch (readErr) {
+      if (!isFirestoreUnavailableError(readErr)) {
+        throw readErr;
+      }
+      try {
+        snap = await getDoc(ref);
+      } catch {
+        snap = null;
+      }
+    }
+
+    if (!snap || !snap.exists()) {
+      await setDoc(
+        ref,
+        {
+          ownerId: safeUid,
+          visibility: session.visibility || 'private',
+          title,
+          examCramMode: Boolean(session.examCramMode),
+          attachmentNoteIds: sanitizedAttachmentIds,
+          messages: sanitizedMessages,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
     } else {
       await updateDoc(ref, {
         title,
@@ -879,15 +925,19 @@ export async function generateQuantLabViaApi(payload: {
   );
 }
 
-export async function solveMathViaApi(payload: {
-  expressionText?: string;
-  imageBase64?: string;
-  mimeType?: string;
-}): Promise<MathSolverResponse> {
+export async function solveMathViaApi(
+  payload: {
+    expressionText?: string;
+    imageBase64?: string;
+    mimeType?: string;
+  },
+  signal?: AbortSignal
+): Promise<MathSolverResponse> {
   return fetchJsonPost<MathSolverResponse>(
     '/api/solve-math',
     payload,
-    'Failed to solve math problem'
+    'Failed to solve math problem',
+    signal
   );
 }
 
@@ -934,138 +984,174 @@ export async function streamStudyChat(
     sigById.set(att.id, getAttachmentSignature(att));
   }
 
-  const executeChatRequest = async (allowCached: boolean): Promise<globalThis.Response> => {
-    return fetch('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal,
-      body: JSON.stringify({
-        sessionId: sessionCache?.sessionId,
-        examCramMode: Boolean(examCramMode),
-        messages: messages.map((m) => ({ role: m.role, text: m.text })),
-        attachments: attachments.map((a) => {
-          const sig = sigById.get(a.id) || getAttachmentSignature(a);
-          const isCachedHit =
-            allowCached &&
-            Boolean(sessionCache) &&
-            sessionCache?.cachedSignatures.get(a.id) === sig;
+  const watchdogController = new AbortController();
+  let timedOut = false;
+  const resetWatchdog = () => {
+    window.clearTimeout(watchdogTimer);
+    watchdogTimer = window.setTimeout(() => {
+      timedOut = true;
+      watchdogController.abort();
+    }, 35_000);
+  };
+  let watchdogTimer = window.setTimeout(() => {
+    timedOut = true;
+    watchdogController.abort();
+  }, 35_000);
 
-          if (isCachedHit) {
+  const onExternalAbort = () => watchdogController.abort();
+  if (signal) {
+    if (signal.aborted) {
+      window.clearTimeout(watchdogTimer);
+      throw new DOMException('Operation aborted', 'AbortError');
+    }
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    const executeChatRequest = async (allowCached: boolean): Promise<globalThis.Response> => {
+      return fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: watchdogController.signal,
+        body: JSON.stringify({
+          sessionId: sessionCache?.sessionId,
+          examCramMode: Boolean(examCramMode),
+          messages: messages.map((m) => ({ role: m.role, text: m.text })),
+          attachments: attachments.map((a) => {
+            const sig = sigById.get(a.id) || getAttachmentSignature(a);
+            const isCachedHit =
+              allowCached &&
+              Boolean(sessionCache) &&
+              sessionCache?.cachedSignatures.get(a.id) === sig;
+
+            if (isCachedHit) {
+              return {
+                id: a.id,
+                title: a.title,
+                courseCode: a.courseCode,
+                fileName: a.fileName,
+                mimeType: a.mimeType,
+                cached: true,
+                signature: sig,
+              };
+            }
+
+            const useInlinePayload = Boolean(a.base64Data && a.base64Data.trim());
             return {
               id: a.id,
               title: a.title,
               courseCode: a.courseCode,
               fileName: a.fileName,
               mimeType: a.mimeType,
-              cached: true,
               signature: sig,
+              contentText: useInlinePayload ? undefined : a.contentText,
+              base64Data: useInlinePayload ? a.base64Data : undefined,
             };
-          }
-
-          const useInlinePayload = Boolean(a.base64Data && a.base64Data.trim());
-          return {
-            id: a.id,
-            title: a.title,
-            courseCode: a.courseCode,
-            fileName: a.fileName,
-            mimeType: a.mimeType,
-            signature: sig,
-            contentText: useInlinePayload ? undefined : a.contentText,
-            base64Data: useInlinePayload ? a.base64Data : undefined,
-          };
+          }),
         }),
-      }),
-    });
-  };
+      });
+    };
 
-  let response = await executeChatRequest(true);
+    let response = await executeChatRequest(true);
 
-  if (response.status === 409 && sessionCache) {
-    try {
-      const errData = (await response.json()) as { code?: string; missingIds?: string[] };
-      if (errData.code === 'CONTEXT_CACHE_MISS') {
-        if (Array.isArray(errData.missingIds) && errData.missingIds.length > 0) {
-          for (const missingId of errData.missingIds) {
-            sessionCache.cachedSignatures.delete(missingId);
+    if (response.status === 409 && sessionCache) {
+      try {
+        const errData = (await response.json()) as { code?: string; missingIds?: string[] };
+        if (errData.code === 'CONTEXT_CACHE_MISS') {
+          if (Array.isArray(errData.missingIds) && errData.missingIds.length > 0) {
+            for (const missingId of errData.missingIds) {
+              sessionCache.cachedSignatures.delete(missingId);
+            }
+          } else {
+            sessionCache.cachedSignatures.clear();
           }
-        } else {
-          sessionCache.cachedSignatures.clear();
+          resetWatchdog();
+          response = await executeChatRequest(false);
         }
+      } catch {
+        sessionCache.cachedSignatures.clear();
+        resetWatchdog();
         response = await executeChatRequest(false);
       }
-    } catch {
-      sessionCache.cachedSignatures.clear();
-      response = await executeChatRequest(false);
     }
-  }
 
-  if (!response.ok) {
-    let message =
-      response.status === 413
-        ? 'Attached files are too large for one chat message. Try removing one or more large files.'
-        : `Chat request failed (${response.status}).`;
-    try {
-      const rawText = await response.text();
-      const errData = JSON.parse(rawText) as { error?: string };
-      if (errData.error) message = errData.error;
-    } catch {
-      // Keep friendly status fallback
-    }
-    throw new Error(message);
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error('Streaming response body is unavailable.');
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const jsonStr = trimmed.slice(5).trim();
-      if (!jsonStr) continue;
+    if (!response.ok) {
+      let message =
+        response.status === 413
+          ? 'Attached files are too large for one chat message. Try removing one or more large files.'
+          : `Chat request failed (${response.status}).`;
       try {
-        const parsed = JSON.parse(jsonStr) as {
-          text?: string;
-          status?: string;
-          cachedAttachmentIds?: string[];
-          done?: boolean;
-          error?: string;
-        };
-        if (parsed.error) {
-          throw new Error(parsed.error);
-        }
-        if (Array.isArray(parsed.cachedAttachmentIds) && sessionCache) {
-          for (const id of parsed.cachedAttachmentIds) {
-            const sig = sigById.get(id);
-            if (sig) {
-              sessionCache.cachedSignatures.set(id, sig);
+        const rawText = await response.text();
+        const errData = JSON.parse(rawText) as { error?: string };
+        if (errData.error) message = errData.error;
+      } catch {
+        // Keep friendly status fallback
+      }
+      throw new Error(message);
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new Error('Streaming response body is unavailable.');
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      resetWatchdog();
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const jsonStr = trimmed.slice(5).trim();
+        if (!jsonStr) continue;
+        try {
+          const parsed = JSON.parse(jsonStr) as {
+            text?: string;
+            status?: string;
+            cachedAttachmentIds?: string[];
+            done?: boolean;
+            error?: string;
+          };
+          if (parsed.error) {
+            throw new Error(parsed.error);
+          }
+          if (Array.isArray(parsed.cachedAttachmentIds) && sessionCache) {
+            for (const id of parsed.cachedAttachmentIds) {
+              const sig = sigById.get(id);
+              if (sig) {
+                sessionCache.cachedSignatures.set(id, sig);
+              }
             }
           }
-        }
-        if (parsed.status) {
-          onStatus?.(parsed.status);
-        }
-        if (parsed.text) {
-          onDelta(parsed.text);
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message !== 'Unexpected end of JSON input') {
-          throw err;
+          if (parsed.status) {
+            onStatus?.(parsed.status);
+          }
+          if (parsed.text) {
+            onDelta(parsed.text);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message !== 'Unexpected end of JSON input') {
+            throw err;
+          }
         }
       }
     }
+  } catch (err) {
+    if (timedOut && err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Response timed out after 35 seconds. Please check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(watchdogTimer);
+    signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 

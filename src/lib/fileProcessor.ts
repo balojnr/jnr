@@ -173,6 +173,34 @@ async function compressImageInBrowser(
   }
 }
 
+export async function compressImageFile(
+  file: File,
+  signal?: AbortSignal
+): Promise<{
+  file: File;
+  mimeType: string;
+  base64Data: string;
+  dataUrl: string;
+}> {
+  if (!isImageFile(file)) {
+    throw new Error('Please choose a PNG, JPG, or WEBP image.');
+  }
+  if (file.size <= 0) {
+    throw new Error(`"${file.name}" is empty (0 bytes).`);
+  }
+  if (file.size > VAULT_LIMITS.MAX_FILE_BYTES) {
+    const maxMb = Math.round(VAULT_LIMITS.MAX_FILE_BYTES / (1024 * 1024));
+    throw new Error(`Image must be ${maxMb} MB or smaller.`);
+  }
+  const { file: compressedFile, base64Data } = await compressImageInBrowser(file, signal);
+  return {
+    file: compressedFile,
+    mimeType: 'image/jpeg',
+    base64Data,
+    dataUrl: `data:image/jpeg;base64,${base64Data}`,
+  };
+}
+
 async function extractPdfTextFromBuffer(
   buffer: ArrayBuffer,
   signal?: AbortSignal

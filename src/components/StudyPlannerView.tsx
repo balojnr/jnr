@@ -16,6 +16,7 @@ import {
   Sunset,
   Trash2,
 } from 'lucide-react';
+import { formatExactError } from '../lib/firebase';
 import { generateStudyPlanViaApi } from '../lib/vaultService';
 import {
   getTodayDateKey,
@@ -267,7 +268,7 @@ export function StudyPlannerView({
       setStartTime('');
       setSelectedNoteId('');
     } catch (err) {
-      setTaskError(err instanceof Error ? err.message : 'Unable to save study task.');
+      setTaskError(formatExactError(err) || 'Unable to save study task.');
     } finally {
       setSavingTask(false);
     }
@@ -320,7 +321,7 @@ export function StudyPlannerView({
       }
       setPlanSummary(response.planSummary);
     } catch (err) {
-      setPlanError(err instanceof Error ? err.message : 'Unable to generate study plan.');
+      setPlanError(formatExactError(err) || 'Unable to generate study plan.');
     } finally {
       setBuildingPlan(false);
     }
@@ -872,9 +873,7 @@ export function StudyPlannerView({
                                   setTaskError(null);
                                   void Promise.resolve(onToggleTodo(item)).catch((err) => {
                                     setTaskError(
-                                      err instanceof Error
-                                        ? err.message
-                                        : 'Unable to update study task.'
+                                      formatExactError(err) || 'Unable to update study task.'
                                     );
                                   });
                                 }}
@@ -976,9 +975,7 @@ export function StudyPlannerView({
                                   setTaskError(null);
                                   void Promise.resolve(onDeleteTodo(item)).catch((err) => {
                                     setTaskError(
-                                      err instanceof Error
-                                        ? err.message
-                                        : 'Unable to delete study task.'
+                                      formatExactError(err) || 'Unable to delete study task.'
                                     );
                                   });
                                 }}

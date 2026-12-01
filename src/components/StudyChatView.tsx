@@ -20,6 +20,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatExactError } from '../lib/firebase';
 import { streamStudyChat } from '../lib/vaultService';
 import {
   formatBytes,
@@ -148,7 +149,7 @@ export function StudyChatView({
     if (lastSentDraftRef.current !== trimmed) {
       lastSentDraftRef.current = trimmed;
       onConsumeDraftPrompt?.();
-      void sendMessage(trimmed);
+      void sendMessage(trimmed, true);
     }
   }, [draftPrompt, onConsumeDraftPrompt]);
 
@@ -205,9 +206,13 @@ export function StudyChatView({
     );
   }, [libraryNotes, pickerSearch]);
 
-  const sendMessage = async (textOverride?: string) => {
+  const sendMessage = async (textOverride?: string, forceAbortCurrent = false) => {
     const prompt = (textOverride ?? input).trim();
-    if (!prompt || streaming) return;
+    if (!prompt) return;
+    if (streaming) {
+      if (!forceAbortCurrent) return;
+      abortControllerRef.current?.abort();
+    }
 
     setError(null);
     if (!textOverride) setInput('');
@@ -269,7 +274,7 @@ export function StudyChatView({
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
-        const msg = err instanceof Error ? err.message : 'Unable to get a response.';
+        const msg = formatExactError(err) || 'Unable to get a response.';
         setError(msg);
         onMessagesChange((prev) =>
           prev.filter((m) => !(m.id === assistantId && m.text.trim() === ''))
@@ -281,8 +286,10 @@ export function StudyChatView({
         ]);
       }
     } finally {
-      abortControllerRef.current = null;
-      setStreaming(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setStreaming(false);
+      }
     }
   };
 
@@ -387,7 +394,7 @@ export function StudyChatView({
         setSavedNoteMsgId((prev) => (prev === msgId ? null : prev));
       }, 2500);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save this response as a note.');
+      setError(formatExactError(err) || 'Unable to save this response as a note.');
     }
   };
 
@@ -408,7 +415,7 @@ export function StudyChatView({
         setSavedCardMsgId((prev) => (prev === msgId ? null : prev));
       }, 2500);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create a flashcard right now.');
+      setError(formatExactError(err) || 'Unable to create a flashcard right now.');
     }
   };
 
@@ -1047,7 +1054,7 @@ export function StudyChatView({
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".pdf,.docx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp"
+              accept=".pdf,.docx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,text/csv,image/png,image/jpeg,image/webp"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {

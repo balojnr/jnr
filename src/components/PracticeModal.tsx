@@ -11,6 +11,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { formatExactError } from '../lib/firebase';
 import { generateQuantLabViaApi, generateQuizViaApi, resolveNoteBlob } from '../lib/vaultService';
 import type {
   LectureNote,
@@ -86,9 +87,16 @@ export function PracticeModal({
 
   const resolveNotePayload = useCallback(async (targetNote: LectureNote) => {
     let base64Data: string | undefined;
-    if (!targetNote.contentText || targetNote.contentText.trim().length < 20) {
+    const text = targetNote.contentText?.trim() || '';
+    const isPlaceholderText =
+      text.length < 20 ||
+      text.startsWith('Original file "') ||
+      text.startsWith('PDF file "') ||
+      text.startsWith('Word document "') ||
+      text.startsWith('Word document saved in your private Vault');
+    if (isPlaceholderText) {
       const blob = await resolveNoteBlob(storageUserId, isCloudConnected, targetNote);
-      if (blob) {
+      if (blob && blob.size <= 3 * 1024 * 1024) {
         base64Data = await readBlobAsBase64(blob);
       }
     }
@@ -128,7 +136,7 @@ export function PracticeModal({
         setQuestions(result.questions);
       } catch (err) {
         if (quizRequestSeqRef.current !== reqId) return;
-        setQuizError(err instanceof Error ? err.message : 'Unable to generate quiz.');
+        setQuizError(formatExactError(err) || 'Unable to generate quiz.');
       } finally {
         window.clearTimeout(timer);
         if (quizRequestSeqRef.current === reqId) {
@@ -178,7 +186,7 @@ export function PracticeModal({
         });
       } catch (err) {
         if (quantRequestSeqRef.current !== reqId) return;
-        setQuantError(err instanceof Error ? err.message : 'Unable to load Quant Lab.');
+        setQuantError(formatExactError(err) || 'Unable to load Quant Lab.');
       } finally {
         window.clearTimeout(timer);
         if (quantRequestSeqRef.current === reqId) {
@@ -284,8 +292,12 @@ export function PracticeModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="practice-modal-title"
+      onClick={onClose}
     >
-      <div className="w-full max-w-4xl max-h-[92vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-4xl max-h-[92vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 flex-1">

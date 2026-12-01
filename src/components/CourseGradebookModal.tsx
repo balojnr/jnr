@@ -7,7 +7,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatExactError } from '../lib/firebase';
 import {
+  getTodayDateKey,
   normalizeCourseCode,
   VAULT_LIMITS,
   type AssessmentCategory,
@@ -78,6 +80,7 @@ export function CourseGradebookModal({
   const [saving, setSaving] = useState(false);
   const [scheduledToast, setScheduledToast] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [scoreDrafts, setScoreDrafts] = useState<Record<string, string>>({});
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -90,6 +93,7 @@ export function CourseGradebookModal({
       setDueDate('');
       setScheduledToast(null);
       setActionError(null);
+      setScoreDrafts({});
     }
     wasOpenRef.current = open;
   }, [open, initialCourseCode, courses]);
@@ -183,33 +187,57 @@ export function CourseGradebookModal({
       setCompleted(false);
       setDueDate('');
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to add assessment.');
+      setActionError(formatExactError(err) || 'Unable to add assessment.');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleScoreUpdate = async (item: CourseAssessment, rawValue: string) => {
+  const handleScoreCommit = async (item: CourseAssessment, rawValue: string) => {
+    const trimmed = rawValue.trim();
+    const currentDisplay = typeof item.scorePercent === 'number' ? String(item.scorePercent) : '';
+    if (trimmed === currentDisplay) {
+      setScoreDrafts((prev) => {
+        if (!(item.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      return;
+    }
+
     setActionError(null);
     try {
-      if (rawValue === '') {
+      if (trimmed === '') {
         await onUpdateAssessment({
           ...item,
           scorePercent: undefined,
           completed: false,
         });
       } else {
-        const num = Math.max(0, Math.min(100, Number(rawValue)));
-        if (Number.isFinite(num)) {
-          await onUpdateAssessment({
-            ...item,
-            scorePercent: num,
-            completed: true,
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+          setActionError('Score must be between 0% and 100%.');
+          setScoreDrafts((prev) => {
+            const next = { ...prev };
+            delete next[item.id];
+            return next;
           });
+          return;
         }
+        await onUpdateAssessment({
+          ...item,
+          scorePercent: Math.round(parsed * 100) / 100,
+          completed: true,
+        });
       }
+      setScoreDrafts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to update grade.');
+      setActionError(formatExactError(err) || 'Unable to update grade.');
     }
   };
 
@@ -218,14 +246,14 @@ export function CourseGradebookModal({
     try {
       await onDeleteAssessment(item);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to remove assessment.');
+      setActionError(formatExactError(err) || 'Unable to remove assessment.');
     }
   };
 
   const handleSchedulePrep = async (item: CourseAssessment) => {
     setActionError(null);
     try {
-      const targetDate = item.dueDate || new Date().toISOString().slice(0, 10);
+      const targetDate = item.dueDate || getTodayDateKey();
       await onAddToPlanner({
         title: `Prep: ${item.title} (${item.weightPercent}%)`,
         notes: `Gradebook weight ${item.weightPercent}% (${item.category})`,
@@ -238,7 +266,7 @@ export function CourseGradebookModal({
       setScheduledToast(`Added "${item.title}" prep to Study Planner`);
       window.setTimeout(() => setScheduledToast(null), 3000);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to schedule prep in planner.');
+      setActionError(formatExactError(err) || 'Unable to schedule prep in planner.');
     }
   };
 
@@ -248,8 +276,14 @@ export function CourseGradebookModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="gradebook-modal-title"
+      onClick={() => {
+        if (!saving) onClose();
+      }}
     >
-      <div className="w-full max-w-4xl max-h-[90vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-4xl max-h-[90vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -541,10 +575,26 @@ export function CourseGradebookModal({
                       min={0}
                       max={100}
                       step="0.5"
-                      value={typeof item.scorePercent === 'number' ? item.scorePercent : ''}
+                      value={
+                        item.id in scoreDrafts
+                          ? scoreDrafts[item.id]
+                          : typeof item.scorePercent === 'number'
+                            ? String(item.scorePercent)
+                            : ''
+                      }
                       placeholder="Score %"
                       aria-label={`Score percentage for ${item.title}`}
-                      onChange={(e) => void handleScoreUpdate(item, e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setScoreDrafts((prev) => ({ ...prev, [item.id]: val }));
+                      }}
+                      onBlur={(e) => void handleScoreCommit(item, e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.currentTarget.blur();
+                        }
+                      }}
                       className="w-20 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                     />
 

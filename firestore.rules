@@ -276,9 +276,15 @@ service cloud.firestore {
         && isOwnerUid(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
+        && (
+          ('createdAt' in existing() && incoming().createdAt == existing().createdAt) ||
+          (!('createdAt' in existing()) && incoming().createdAt == request.time)
+        )
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']);
+        && (
+          ('createdAt' in existing() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt'])) ||
+          (!('createdAt' in existing()) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'createdAt', 'updatedAt']))
+        );
       allow delete: if isValidId(userId) && isOwnerUid(userId);
 
       // -----------------------------------------------------------------------

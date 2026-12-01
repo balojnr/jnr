@@ -7,6 +7,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatExactError } from '../lib/firebase';
 import {
   computeNextSm2Schedule,
   normalizeCourseCode,
@@ -16,6 +17,7 @@ import {
   type FlashcardRating,
   type LectureNote,
 } from '../types/vault';
+import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface FlashcardsModalProps {
   open: boolean;
@@ -111,7 +113,7 @@ export function FlashcardsModal({
         setReviewIndex(0);
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to save flashcard review.');
+      setActionError(formatExactError(err) || 'Unable to save flashcard review.');
     }
   };
 
@@ -165,7 +167,7 @@ export function FlashcardsModal({
       setNewFront('');
       setNewBack('');
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to create flashcard.');
+      setActionError(formatExactError(err) || 'Unable to create flashcard.');
     } finally {
       setSaving(false);
     }
@@ -176,7 +178,7 @@ export function FlashcardsModal({
     try {
       await onDeleteFlashcard(card);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to delete flashcard.');
+      setActionError(formatExactError(err) || 'Unable to delete flashcard.');
     }
   };
 
@@ -186,8 +188,14 @@ export function FlashcardsModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="flashcards-modal-title"
+      onClick={() => {
+        if (!saving) onClose();
+      }}
     >
-      <div className="w-full max-w-3xl max-h-[90vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-3xl max-h-[90vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -330,29 +338,42 @@ export function FlashcardsModal({
                 </div>
 
                 {/* Flip Card Surface */}
-                <button
-                  type="button"
-                  onClick={() => setFlipped((f) => !f)}
-                  className="w-full min-h-[240px] p-6 sm:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 hover:border-blue-500/50 transition-colors text-left flex flex-col justify-between cursor-pointer"
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => {
+                    const target = e.target as HTMLElement | null;
+                    if (target?.closest('a')) return;
+                    if (window.getSelection()?.toString()) return;
+                    setFlipped((f) => !f);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setFlipped((f) => !f);
+                    }
+                  }}
+                  aria-label={flipped ? 'Flashcard answer — click to show question' : 'Flashcard question — click to reveal answer'}
+                  className="w-full min-h-[240px] p-6 sm:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 hover:border-blue-500/50 transition-colors text-left flex flex-col justify-between cursor-pointer select-text"
                 >
                   <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-3">
                     <span>{flipped ? 'Answer / Explanation' : 'Prompt / Question'}</span>
                     <span>Space or Click to Flip</span>
                   </div>
 
-                  <div className="my-auto py-3">
+                  <div className="my-auto py-3 w-full">
                     {!flipped ? (
-                      <p className="text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100 leading-relaxed whitespace-pre-wrap">
-                        {activeCard.front}
-                      </p>
+                      <div className="text-base sm:text-lg font-medium text-slate-900 dark:text-slate-100">
+                        <MarkdownRenderer content={activeCard.front} />
+                      </div>
                     ) : (
-                      <div className="space-y-3">
-                        <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 border-b border-slate-200 dark:border-slate-800 pb-2">
-                          {activeCard.front}
-                        </p>
-                        <p className="text-sm sm:text-base text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-wrap">
-                          {activeCard.back}
-                        </p>
+                      <div className="space-y-3 w-full">
+                        <div className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800 pb-2.5 opacity-80">
+                          <MarkdownRenderer content={activeCard.front} />
+                        </div>
+                        <div className="w-full">
+                          <MarkdownRenderer content={activeCard.back} />
+                        </div>
                       </div>
                     )}
                   </div>
@@ -360,7 +381,7 @@ export function FlashcardsModal({
                   <div className="text-[11px] text-slate-400 font-mono">
                     Interval: {activeCard.intervalDays}d · Reviews: {activeCard.repetitions}
                   </div>
-                </button>
+                </div>
 
                 {!flipped ? (
                   <div className="flex justify-center">
@@ -539,12 +560,12 @@ export function FlashcardsModal({
                               </span>
                             )}
                           </div>
-                          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                            {card.front}
-                          </p>
-                          <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">
-                            {card.back}
-                          </p>
+                          <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                            <MarkdownRenderer content={card.front} />
+                          </div>
+                          <div className="max-h-28 overflow-hidden text-xs text-slate-600 dark:text-slate-300 opacity-90">
+                            <MarkdownRenderer content={card.back} />
+                          </div>
                         </div>
                         <button
                           type="button"

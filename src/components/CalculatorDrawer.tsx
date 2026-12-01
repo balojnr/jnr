@@ -11,6 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { compressImageFile } from '../lib/fileProcessor';
 import { solveMathViaApi } from '../lib/vaultService';
 import type { MathSolverResponse } from '../types/vault';
 
@@ -285,11 +286,15 @@ export function CalculatorDrawer({ open, onClose, onAskTutor }: CalculatorDrawer
   const [copiedAnswer, setCopiedAnswer] = useState(false);
 
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const solveAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        solveAbortRef.current?.abort();
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -318,41 +323,27 @@ export function CalculatorDrawer({ open, onClose, onAskTutor }: CalculatorDrawer
     setExpression((prev) => prev + tok);
   };
 
-  const handleImagePick = (file: File) => {
-    if (!file.type.startsWith('image/')) {
-      setSolveError('Please choose a PNG, JPG, or WEBP image.');
-      return;
-    }
-    if (file.size > 15 * 1024 * 1024) {
-      setSolveError('Image must be 15 MB or smaller for AI Math Solver.');
-      return;
-    }
+  const handleImagePick = async (file: File) => {
     setSolveError(null);
-    const reader = new FileReader();
-    reader.onerror = () => {
-      setSolveError('Unable to read the selected image file. Please try another photo.');
-    };
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      const comma = dataUrl.indexOf(',');
-      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
-      if (!base64) {
-        setSolveError('The selected image could not be encoded.');
-        return;
-      }
+    try {
+      const compressed = await compressImageFile(file);
       setImagePreview({
-        dataUrl,
-        base64,
-        mimeType: file.type || 'image/png',
-        name: file.name,
+        dataUrl: compressed.dataUrl,
+        base64: compressed.base64Data,
+        mimeType: compressed.mimeType,
+        name: compressed.file.name,
       });
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      setSolveError(err instanceof Error ? err.message : 'Unable to process the selected image.');
+    }
   };
 
   const handleSolveMath = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if ((!problemInput.trim() && !imagePreview) || solving) return;
+
+    const controller = new AbortController();
+    solveAbortRef.current = controller;
 
     setSolving(true);
     setSolveError(null);
@@ -362,16 +353,22 @@ export function CalculatorDrawer({ open, onClose, onAskTutor }: CalculatorDrawer
     }, 2200);
 
     try {
-      const result = await solveMathViaApi({
-        expressionText: problemInput.trim() || undefined,
-        imageBase64: imagePreview?.base64,
-        mimeType: imagePreview?.mimeType,
-      });
+      const result = await solveMathViaApi(
+        {
+          expressionText: problemInput.trim() || undefined,
+          imageBase64: imagePreview?.base64,
+          mimeType: imagePreview?.mimeType,
+        },
+        controller.signal
+      );
       setSolution(result);
     } catch (err) {
-      setSolveError(err instanceof Error ? err.message : 'Unable to solve problem.');
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setSolveError(err instanceof Error ? err.message : 'Unable to solve problem.');
+      }
     } finally {
       window.clearTimeout(slowTimer);
+      solveAbortRef.current = null;
       setSolving(false);
     }
   };
@@ -380,11 +377,18 @@ export function CalculatorDrawer({ open, onClose, onAskTutor }: CalculatorDrawer
     if (!solution?.finalAnswer) return;
     try {
       await navigator.clipboard.writeText(solution.finalAnswer);
-      setCopiedAnswer(true);
-      window.setTimeout(() => setCopiedAnswer(false), 1800);
     } catch {
-      // Ignore clipboard failure
+      const textarea = document.createElement('textarea');
+      textarea.value = solution.finalAnswer;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      textarea.remove();
     }
+    setCopiedAnswer(true);
+    window.setTimeout(() => setCopiedAnswer(false), 1800);
   };
 
   if (!open) return null;
@@ -651,36 +655,48 @@ export function CalculatorDrawer({ open, onClose, onAskTutor }: CalculatorDrawer
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) handleImagePick(f);
+                    if (f) void handleImagePick(f);
                     e.target.value = '';
                   }}
                 />
                 <button
                   type="button"
+                  disabled={solving}
                   onClick={() => imageInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
                 >
                   <ImageIcon className="w-3.5 h-3.5" />
                   <span>{imagePreview ? 'Change Photo' : 'Photo of Problem'}</span>
                 </button>
 
-                <button
-                  type="submit"
-                  disabled={solving || (!problemInput.trim() && !imagePreview)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
-                >
-                  {solving ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>{solveStatus}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Solve Step-by-Step</span>
-                    </>
+                <div className="flex items-center gap-2">
+                  {solving && (
+                    <button
+                      type="button"
+                      onClick={() => solveAbortRef.current?.abort()}
+                      className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
                   )}
-                </button>
+                  <button
+                    type="submit"
+                    disabled={solving || (!problemInput.trim() && !imagePreview)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    {solving ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>{solveStatus}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Solve Step-by-Step</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
               {imagePreview && (

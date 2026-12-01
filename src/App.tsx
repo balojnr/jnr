@@ -305,6 +305,13 @@ export default function App() {
         setSnapshotSyncState('offline');
       } else {
         setSnapshotSyncState('synced');
+        setAuthError((prev) =>
+          prev &&
+          (prev.toLowerCase().includes('permission denied') ||
+            prev.toLowerCase().includes('offline'))
+            ? null
+            : prev
+        );
       }
     },
     []
@@ -466,11 +473,17 @@ export default function App() {
           })
           .catch((err) => {
             console.warn('Cloud profile sync warning:', err);
-            const detail = formatExactError(err);
-            pushToast(detail, 'error');
-            if (!isFirestoreUnavailableError(err)) {
-              setAuthError(detail);
+            if (isFirestoreUnavailableError(err)) {
+              setSnapshotSyncState('offline');
+              return;
             }
+            const detail = formatExactError(err);
+            const isPermDenied = detail.toLowerCase().includes('permission denied') || detail.toLowerCase().includes('missing or insufficient permissions');
+            const friendly = isPermDenied
+              ? 'Permission denied on Firebase project "klasvault" (database "default"). Publish the updated firestore.rules in Firebase Console → Firestore Database → Rules.'
+              : detail;
+            pushToast(friendly, 'error');
+            setAuthError(friendly);
           });
       }
     });
@@ -513,7 +526,17 @@ export default function App() {
         console.warn(`Firestore listener paused (${path}):`, error);
         return;
       }
-      handleFirestoreError(error, OperationType.LIST, path);
+      const msg = error instanceof Error ? error.message : String(error || '');
+      if (msg.toLowerCase().includes('missing or insufficient permissions')) {
+        setAuthError(
+          'Permission denied on Firebase project "klasvault" (database "default"). Open Firebase Console → Firestore Database (default) → Rules and publish the updated firestore.rules.'
+        );
+      }
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Structured diagnostic already logged; prevent uncaught async callback crash
+      }
     };
 
     const unsubCourses = onSnapshot(
@@ -909,9 +932,8 @@ export default function App() {
       } catch (err) {
         console.warn('Shared course import error:', err);
         setAuthError(
-          err instanceof Error
-            ? err.message
-            : 'Unable to import this shared course right now. Please try again.'
+          formatExactError(err) ||
+            'Unable to import this shared course right now. Please try again.'
         );
       } finally {
         const cleanUrl = new URL(window.location.href);
@@ -1129,20 +1151,13 @@ export default function App() {
   };
 
   const handleDeleteNote = async (note: LectureNote) => {
-    try {
-      if (isCloudConnected && user) {
-        await deleteCloudNote(user.uid, note);
-      } else {
-        setLocalNotes((prev) => prev.filter((n) => n.id !== note.id));
-      }
-      await deleteFileBlob(activeUserId, note.id);
-      setChatAttachments((prev) => prev.filter((a) => a.id !== note.id));
-    } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Unable to delete this note right now.'
-      );
-      throw err;
+    if (isCloudConnected && user) {
+      await deleteCloudNote(user.uid, note);
+    } else {
+      setLocalNotes((prev) => prev.filter((n) => n.id !== note.id));
     }
+    await deleteFileBlob(activeUserId, note.id);
+    setChatAttachments((prev) => prev.filter((a) => a.id !== note.id));
   };
 
   const handleMasterNote = useCallback(
@@ -1780,7 +1795,6 @@ export default function App() {
         .trim()
         .slice(0, VAULT_LIMITS.FLASHCARD_FRONT_MAX);
       const cleanBack = answerText
-        .replace(/^#+\s*/gm, '')
         .trim()
         .slice(0, VAULT_LIMITS.FLASHCARD_BACK_MAX);
 
@@ -1889,9 +1903,8 @@ export default function App() {
     } catch (err) {
       console.warn('Guest import error:', err);
       setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to move all guest items to your Google account right now. Your guest items remain saved on this device.'
+        formatExactError(err) ||
+          'Unable to move all guest items to your Google account right now. Your guest items remain saved on this device.'
       );
     } finally {
       setImportingGuest(false);
@@ -2419,7 +2432,6 @@ export default function App() {
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onAuthSuccess={(message) => pushToast(message, 'success')}
-        onAuthError={(message) => pushToast(message, 'error')}
         onStartDemoSession={handleStartDemoSession}
         demoActive={isDemoSession}
       />

@@ -13,6 +13,7 @@ import {
   StickyNote,
   X,
 } from 'lucide-react';
+import { formatExactError } from '../lib/firebase';
 import { resolveNoteBlob } from '../lib/vaultService';
 import {
   formatBytes,
@@ -56,7 +57,8 @@ export function DocumentReaderModal({
   onUpdateNote,
   onOpenFlashcardsForNote,
 }: DocumentReaderModalProps) {
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [originalBlobUrl, setOriginalBlobUrl] = useState<string | null>(null);
+  const [fallbackTextUrl, setFallbackTextUrl] = useState<string | null>(null);
   const [loadingBlob, setLoadingBlob] = useState(false);
   const [viewMode, setViewMode] = useState<'readable' | 'original' | 'margin'>('readable');
   const [editing, setEditing] = useState(false);
@@ -71,7 +73,8 @@ export function DocumentReaderModal({
   useEffect(() => {
     if (!note) return;
     let revoked = false;
-    let url: string | null = null;
+    let origUrl: string | null = null;
+    let textUrl: string | null = null;
 
     const isBinaryPreview =
       note.mimeType === 'application/pdf' ||
@@ -87,25 +90,39 @@ export function DocumentReaderModal({
     setMarginDraft(note.personalNotes || '');
     setSavedFlag(false);
     setLoadingBlob(true);
-    setBlobUrl(null);
+    setOriginalBlobUrl(null);
+    setFallbackTextUrl(null);
 
     resolveNoteBlob(storageUserId, isCloudConnected, note)
       .then((blob) => {
         if (revoked) return;
         if (blob) {
-          url = URL.createObjectURL(blob);
-          setBlobUrl(url);
-        } else if (note.contentText) {
-          const fallbackBlob = new Blob([note.contentText], { type: 'text/markdown;charset=utf-8' });
-          url = URL.createObjectURL(fallbackBlob);
-          setBlobUrl(url);
+          origUrl = URL.createObjectURL(blob);
+          setOriginalBlobUrl(origUrl);
+        } else {
+          if (isBinaryPreview) {
+            setViewMode('readable');
+          }
+          if (note.contentText) {
+            const fallbackBlob = new Blob([note.contentText], {
+              type: 'text/markdown;charset=utf-8',
+            });
+            textUrl = URL.createObjectURL(fallbackBlob);
+            setFallbackTextUrl(textUrl);
+          }
         }
       })
       .catch(() => {
-        if (!revoked && note.contentText) {
-          const fallbackBlob = new Blob([note.contentText], { type: 'text/markdown;charset=utf-8' });
-          url = URL.createObjectURL(fallbackBlob);
-          setBlobUrl(url);
+        if (revoked) return;
+        if (isBinaryPreview) {
+          setViewMode('readable');
+        }
+        if (note.contentText) {
+          const fallbackBlob = new Blob([note.contentText], {
+            type: 'text/markdown;charset=utf-8',
+          });
+          textUrl = URL.createObjectURL(fallbackBlob);
+          setFallbackTextUrl(textUrl);
         }
       })
       .finally(() => {
@@ -114,7 +131,8 @@ export function DocumentReaderModal({
 
     return () => {
       revoked = true;
-      if (url) URL.revokeObjectURL(url);
+      if (origUrl) URL.revokeObjectURL(origUrl);
+      if (textUrl) URL.revokeObjectURL(textUrl);
     };
   }, [storageUserId, isCloudConnected, note?.id, note?.mimeType, note?.fileName, note?.storagePath, note?.fileChunkCount]);
 
@@ -142,7 +160,10 @@ export function DocumentReaderModal({
   const isPdf =
     note.mimeType === 'application/pdf' || note.fileName.toLowerCase().endsWith('.pdf');
   const isImage = note.mimeType.startsWith('image/');
-  const hasBinaryViewer = Boolean((isPdf || isImage) && blobUrl);
+  const hasBinaryViewer = Boolean((isPdf || isImage) && originalBlobUrl);
+  const downloadHref = originalBlobUrl || fallbackTextUrl;
+  const baseName = (note.fileName || note.title || 'note').replace(/\.[^/.]+$/, '');
+  const downloadName = originalBlobUrl ? note.fileName : `${baseName}.md`;
   const fileSyncedToCloud = isCloudConnected && Boolean(note.fileChunkCount || note.storagePath);
 
   const handleSaveEdits = async () => {
@@ -161,7 +182,7 @@ export function DocumentReaderModal({
       setSavedFlag(true);
       window.setTimeout(() => setSavedFlag(false), 2000);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Unable to save changes right now.');
+      setSaveError(formatExactError(err) || 'Unable to save changes right now.');
     } finally {
       setSaving(false);
     }
@@ -173,8 +194,14 @@ export function DocumentReaderModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="doc-reader-title"
+      onClick={() => {
+        if (!saving) onClose();
+      }}
     >
-      <div className="w-full max-w-5xl h-[90vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-5xl h-[90vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 flex-1">
@@ -214,10 +241,10 @@ export function DocumentReaderModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {blobUrl && (
+            {downloadHref && (
               <a
-                href={blobUrl}
-                download={note.fileName}
+                href={downloadHref}
+                download={downloadName}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -289,7 +316,7 @@ export function DocumentReaderModal({
         {/* Sub-toolbar */}
         <div className="px-5 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="inline-flex p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800">
-            {(isPdf || isImage) && (
+            {(isPdf || isImage) && (hasBinaryViewer || loadingBlob) && (
               <button
                 type="button"
                 onClick={() => {
@@ -425,14 +452,14 @@ export function DocumentReaderModal({
           ) : viewMode === 'original' && hasBinaryViewer ? (
             isPdf ? (
               <iframe
-                src={blobUrl!}
+                src={originalBlobUrl!}
                 title={note.fileName}
                 className="w-full h-full min-h-[500px] rounded-lg border border-slate-200 dark:border-slate-800 bg-white"
               />
             ) : (
               <div className="h-full flex items-center justify-center">
                 <img
-                  src={blobUrl!}
+                  src={originalBlobUrl!}
                   alt={note.fileName}
                   referrerPolicy="no-referrer"
                   className="max-w-full max-h-full object-contain rounded-lg border border-slate-200 dark:border-slate-800"

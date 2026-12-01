@@ -89,8 +89,19 @@ function resolveFirebaseSetup(): {
     );
   }
 
+  const rawDatabaseId = envCfg.databaseId.trim();
+  const isMeasurementId = /^G-[A-Z0-9]+$/i.test(rawDatabaseId);
+  if (isMeasurementId) {
+    console.warn(
+      `[KlasVault Firebase] Ignoring Google Analytics Measurement ID "${rawDatabaseId}" in NEXT_PUBLIC_FIREBASE_DATABASE_ID.`
+    );
+  }
+  const sanitizedDatabaseId =
+    rawDatabaseId && !isMeasurementId && rawDatabaseId !== '(default)'
+      ? rawDatabaseId
+      : '';
   const resolvedDatabaseId =
-    envCfg.databaseId || (envCfg.projectId === 'klasvault' ? 'default' : undefined);
+    sanitizedDatabaseId || (envCfg.projectId === 'klasvault' ? 'default' : undefined);
 
   return {
     options: {
@@ -134,7 +145,7 @@ console.info(
 function createFirestoreInstance(app: typeof firebaseApp, databaseId?: string): Firestore {
   try {
     const firestoreSettings = {
-      experimentalAutoDetectLongPolling: true,
+      experimentalForceLongPolling: true,
       localCache: persistentLocalCache({
         tabManager: persistentMultipleTabManager(),
       }),
@@ -217,7 +228,14 @@ export function formatExactError(error: unknown): string {
       // Keep rawMessage
     }
   }
-  return code ? `${code}: ${cleanMessage}` : cleanMessage;
+  const lower = cleanMessage.toLowerCase();
+  if (code === 'permission-denied' || lower.includes('missing or insufficient permissions')) {
+    return 'Cloud permission denied. Please check your Firebase Firestore rules or sign in again.';
+  }
+  if (code === 'unavailable' || lower.includes('the client is offline')) {
+    return 'Cloud sync is currently offline. Your changes are still saved on this device.';
+  }
+  return code && !lower.startsWith(code.toLowerCase()) ? `${code}: ${cleanMessage}` : cleanMessage;
 }
 
 export async function signInWithGoogle(): Promise<User> {
