@@ -23,12 +23,20 @@ import {
 import {
   db,
   firebaseApp,
+  getCurrentIdToken,
   handleFirestoreError,
   isFirestoreUnavailableError,
   OperationType,
   storage,
 } from './firebase';
-import { getFileBlob, saveFileBlob } from './localStore';
+import {
+  getFileBlob,
+  listPendingSubmissions,
+  removePendingSubmission,
+  saveFileBlob,
+  updatePendingSubmissionError,
+  type PendingSubmissionRecord,
+} from './localStore';
 import {
   type ChatAttachment,
   type ChatMessage,
@@ -41,8 +49,11 @@ import {
   type MathSolverResponse,
   type QuantLabResponse,
   type QuizResponse,
+  type QuizResultRecord,
   type StudyPlanResponse,
   type StudyTodoItem,
+  type SubmissionReceipt,
+  type SubmissionRequest,
   VAULT_LIMITS,
   normalizeCourseCode,
   sanitizeId,
@@ -62,9 +73,20 @@ export async function ensureUserProfile(user: User): Promise<void> {
     VAULT_LIMITS.EMAIL_MAX
   );
   const photoURL = (user.photoURL || '').slice(0, VAULT_LIMITS.PHOTO_URL_MAX);
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
   try {
     let snap = null;
+    if (isOffline) {
+      try {
+        snap = await getDoc(ref);
+      } catch {
+        snap = null;
+      }
+      // Return immediately while offline so queued Firestore reads/writes work via persistent cache
+      return;
+    }
+
     try {
       snap = await getDocFromServer(ref);
     } catch (readErr) {
@@ -209,6 +231,54 @@ export async function markCloudNoteMastered(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveCloudQuizAttempt(
+  ownerId: string,
+  attempt: QuizResultRecord
+): Promise<void> {
+  const safeUid = sanitizeId(ownerId);
+  const safeAttemptId = sanitizeId(attempt.id);
+  const path = `users/${safeUid}/attempts/${safeAttemptId}`;
+  const ref = doc(db, 'users', safeUid, 'attempts', safeAttemptId);
+
+  try {
+    let existingSnap = null;
+    try {
+      existingSnap = await getDoc(ref);
+    } catch {
+      existingSnap = null;
+    }
+    if (existingSnap?.exists()) {
+      return;
+    }
+
+    const total = Math.max(1, Math.min(20, Math.round(attempt.total || 1)));
+    const score = Math.max(0, Math.min(total, Math.round(attempt.score || 0)));
+    const passed =
+      typeof attempt.passed === 'boolean' ? attempt.passed : score / total >= 0.6;
+    const answers = Array.isArray(attempt.answers)
+      ? attempt.answers.slice(0, 20).map((a) =>
+          typeof a === 'number' && Number.isInteger(a) && a >= 0 && a < 4 ? a : -1
+        )
+      : [];
+
+    await setDoc(ref, {
+      ownerId: safeUid,
+      noteId: sanitizeId(attempt.noteId, 'note'),
+      courseCode: normalizeCourseCode(attempt.courseCode || 'GENERAL'),
+      score,
+      total,
+      passed,
+      verified: Boolean(attempt.verified),
+      answers,
+      receiptSignature: (attempt.receiptSignature || '').slice(0, 200),
+      completedAtMs: Math.max(0, Math.round(attempt.completedAtMs || Date.now())),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
@@ -469,14 +539,20 @@ export async function resolveNoteBlob(
   isCloudConnected: boolean,
   note: LectureNote
 ): Promise<Blob | null> {
+  // 1. Always check IndexedDB offline file store first (instant offline & online)
   const local = await getFileBlob(storageUserId, note.id);
   if (local?.blob) return local.blob;
 
-  if (!isCloudConnected) return null;
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (!isCloudConnected || isOffline) return null;
 
+  // 2. Fallback to network fetch from Firebase Storage / Firestore chunks and cache locally
   const cloudBlob = await downloadCloudNoteFile(storageUserId, note);
   if (cloudBlob) {
-    await saveFileBlob(storageUserId, note.id, cloudBlob, note.contentText);
+    await saveFileBlob(storageUserId, note.id, cloudBlob, note.contentText, {
+      fileName: note.fileName,
+      mimeType: note.mimeType,
+    });
     return cloudBlob;
   }
 
@@ -558,16 +634,12 @@ export async function saveCloudChatSession(
   try {
     let snap = null;
     try {
-      snap = await getDocFromServer(ref);
+      snap = await getDoc(ref);
     } catch (readErr) {
       if (!isFirestoreUnavailableError(readErr)) {
         throw readErr;
       }
-      try {
-        snap = await getDoc(ref);
-      } catch {
-        snap = null;
-      }
+      snap = null;
     }
 
     if (!snap || !snap.exists()) {
@@ -816,7 +888,20 @@ export async function deleteCloudAssessment(ownerId: string, assessmentId: strin
   }
 }
 
-const API_TIMEOUT_MS = 35_000;
+const API_TIMEOUT_MS = 55_000;
+
+async function buildApiHeaders(
+  extraHeaders: Record<string, string> = {}
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extraHeaders };
+  const token = await getCurrentIdToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  } else {
+    headers['X-KlasVault-Guest'] = '1';
+  }
+  return headers;
+}
 
 async function fetchJsonPost<T>(
   url: string,
@@ -837,9 +922,10 @@ async function fetchJsonPost<T>(
   }
 
   try {
+    const headers = await buildApiHeaders({ 'Content-Type': 'application/json' });
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       signal: controller.signal,
       body: JSON.stringify(payload),
     });
@@ -870,7 +956,7 @@ async function fetchJsonPost<T>(
     return data;
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
-      throw new Error('Request timed out after 35 seconds. Please check your connection and try again.');
+      throw new Error('Request timed out after 55 seconds. Please check your connection and try again.');
     }
     throw error;
   } finally {
@@ -898,6 +984,7 @@ export async function extractNoteViaApi(
 }
 
 export async function generateQuizViaApi(payload: {
+  noteId?: string;
   title: string;
   courseCode: string;
   fileName: string;
@@ -906,6 +993,112 @@ export async function generateQuizViaApi(payload: {
   base64Data?: string;
 }): Promise<QuizResponse> {
   return fetchJsonPost<QuizResponse>('/api/quiz', payload, 'Failed to generate quiz');
+}
+
+export async function submitQuizAttemptViaApi(
+  payload: SubmissionRequest
+): Promise<SubmissionReceipt> {
+  return fetchJsonPost<SubmissionReceipt>(
+    '/api/submissions',
+    payload,
+    'Failed to submit quiz answers'
+  );
+}
+
+function isNonRetryableTokenRejection(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    msg.includes('quiz token') ||
+    msg.includes('quiz session expired') ||
+    msg.includes('signature verification failed') ||
+    msg.includes('invalid attemptid')
+  );
+}
+
+export async function syncQuizAttemptSubmission(
+  ownerId: string,
+  isCloudConnected: boolean,
+  pending: PendingSubmissionRecord
+): Promise<QuizResultRecord> {
+  let finalScore = pending.localScore;
+  let finalTotal = pending.localTotal;
+  let passed = finalTotal > 0 && finalScore / finalTotal >= 0.6;
+  let verified = false;
+  let receiptSignature: string | undefined;
+
+  if (pending.quizToken) {
+    try {
+      const receipt = await submitQuizAttemptViaApi({
+        attemptId: pending.attemptId,
+        noteId: pending.noteId,
+        courseCode: pending.courseCode,
+        quizToken: pending.quizToken,
+        answers: pending.answers,
+      });
+      finalScore = receipt.score;
+      finalTotal = receipt.total;
+      passed = receipt.passed;
+      verified = receipt.verified;
+      receiptSignature = receipt.receiptSignature;
+    } catch (err) {
+      if (!isNonRetryableTokenRejection(err)) {
+        throw err;
+      }
+      // Server restarted with a new ephemeral signing key or 6h token expired while offline:
+      // keep the student's saved local score and continue persisting to their vault.
+    }
+  }
+
+  const record: QuizResultRecord = {
+    id: pending.attemptId,
+    ownerId,
+    noteId: pending.noteId,
+    courseCode: pending.courseCode,
+    score: finalScore,
+    total: finalTotal,
+    completedAtMs: pending.createdAtMs,
+    answers: pending.answers,
+    passed,
+    verified,
+    receiptSignature,
+    syncStatus: 'synced',
+  };
+
+  if (isCloudConnected) {
+    await saveCloudQuizAttempt(ownerId, record);
+    if (passed) {
+      await markCloudNoteMastered(ownerId, pending.noteId, finalScore, finalTotal).catch(() => {
+        // Non-fatal if the source note was deleted before the offline quiz flushed
+      });
+    }
+  }
+
+  await removePendingSubmission(ownerId, pending.attemptId);
+  return record;
+}
+
+export async function flushPendingSubmissions(
+  ownerId: string,
+  isCloudConnected: boolean,
+  onSynced?: (record: QuizResultRecord) => void
+): Promise<{ syncedCount: number; pendingCount: number }> {
+  const queue = await listPendingSubmissions(ownerId);
+  let syncedCount = 0;
+  let remaining = 0;
+
+  for (const item of queue) {
+    try {
+      const synced = await syncQuizAttemptSubmission(ownerId, isCloudConnected, item);
+      syncedCount++;
+      onSynced?.(synced);
+    } catch (err) {
+      remaining++;
+      const msg = err instanceof Error ? err.message : 'Network error';
+      await updatePendingSubmissionError(ownerId, item.attemptId, msg);
+    }
+  }
+
+  return { syncedCount, pendingCount: remaining };
 }
 
 export async function generateQuantLabViaApi(payload: {
@@ -991,12 +1184,12 @@ export async function streamStudyChat(
     watchdogTimer = window.setTimeout(() => {
       timedOut = true;
       watchdogController.abort();
-    }, 35_000);
+    }, API_TIMEOUT_MS);
   };
   let watchdogTimer = window.setTimeout(() => {
     timedOut = true;
     watchdogController.abort();
-  }, 35_000);
+  }, API_TIMEOUT_MS);
 
   const onExternalAbort = () => watchdogController.abort();
   if (signal) {
@@ -1009,9 +1202,10 @@ export async function streamStudyChat(
 
   try {
     const executeChatRequest = async (allowCached: boolean): Promise<globalThis.Response> => {
+      const headers = await buildApiHeaders({ 'Content-Type': 'application/json' });
       return fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         signal: watchdogController.signal,
         body: JSON.stringify({
           sessionId: sessionCache?.sessionId,
@@ -1146,7 +1340,7 @@ export async function streamStudyChat(
     }
   } catch (err) {
     if (timedOut && err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('Response timed out after 35 seconds. Please check your connection and try again.');
+      throw new Error('Response timed out after 55 seconds. Please check your connection and try again.');
     }
     throw err;
   } finally {

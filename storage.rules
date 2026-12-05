@@ -8,7 +8,9 @@ service firebase.storage {
       allow create, update: if request.auth != null
         && request.auth.uid == userId
         && request.resource != null
-        && request.resource.size <= 10 * 1024 * 1024;
+        && request.resource.size <= 10 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('^(application/pdf|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document|application/vnd\\.openxmlformats-officedocument\\.presentationml\\.presentation|text/(plain|markdown|csv)|application/json|image/(png|jpeg|webp|gif))$');
     }
 
     match /{allPaths=**} {

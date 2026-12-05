@@ -2,10 +2,12 @@ import { getApp, getApps, initializeApp, type FirebaseOptions } from 'firebase/a
 import {
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
@@ -20,6 +22,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
+import bundledAppletConfig from '../../firebase-applet-config.json';
 
 interface EnvFirebaseValues {
   apiKey: string;
@@ -40,7 +43,7 @@ function pickEnv(primary?: string, secondary?: string): string {
 function resolveFirebaseSetup(): {
   options: FirebaseOptions;
   databaseId?: string;
-  source: 'env';
+  source: 'env' | 'applet-config';
   isValid: boolean;
   missingKeys: string[];
 } {
@@ -75,11 +78,37 @@ function resolveFirebaseSetup(): {
     ),
   };
 
+  const hasEnvPrimary = Boolean(
+    envCfg.apiKey && envCfg.authDomain && envCfg.projectId && envCfg.appId
+  );
+
+  const fallbackCfg = bundledAppletConfig as Partial<{
+    apiKey: string;
+    authDomain: string;
+    projectId: string;
+    storageBucket: string;
+    messagingSenderId: string;
+    appId: string;
+    firestoreDatabaseId: string;
+  }>;
+
+  const effectiveCfg: EnvFirebaseValues = hasEnvPrimary
+    ? envCfg
+    : {
+        apiKey: pickEnv(envCfg.apiKey, fallbackCfg.apiKey),
+        authDomain: pickEnv(envCfg.authDomain, fallbackCfg.authDomain),
+        projectId: pickEnv(envCfg.projectId, fallbackCfg.projectId),
+        storageBucket: pickEnv(envCfg.storageBucket, fallbackCfg.storageBucket),
+        messagingSenderId: pickEnv(envCfg.messagingSenderId, fallbackCfg.messagingSenderId),
+        appId: pickEnv(envCfg.appId, fallbackCfg.appId),
+        databaseId: pickEnv(envCfg.databaseId, fallbackCfg.firestoreDatabaseId),
+      };
+
   const requiredPairs: Array<[string, string]> = [
-    ['NEXT_PUBLIC_FIREBASE_API_KEY', envCfg.apiKey],
-    ['NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN', envCfg.authDomain],
-    ['NEXT_PUBLIC_FIREBASE_PROJECT_ID', envCfg.projectId],
-    ['NEXT_PUBLIC_FIREBASE_APP_ID', envCfg.appId],
+    ['NEXT_PUBLIC_FIREBASE_API_KEY', effectiveCfg.apiKey],
+    ['NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN', effectiveCfg.authDomain],
+    ['NEXT_PUBLIC_FIREBASE_PROJECT_ID', effectiveCfg.projectId],
+    ['NEXT_PUBLIC_FIREBASE_APP_ID', effectiveCfg.appId],
   ];
   const missingKeys = requiredPairs.filter(([, val]) => !val).map(([key]) => key);
 
@@ -89,7 +118,7 @@ function resolveFirebaseSetup(): {
     );
   }
 
-  const rawDatabaseId = envCfg.databaseId.trim();
+  const rawDatabaseId = effectiveCfg.databaseId.trim();
   const isMeasurementId = /^G-[A-Z0-9]+$/i.test(rawDatabaseId);
   if (isMeasurementId) {
     console.warn(
@@ -101,21 +130,21 @@ function resolveFirebaseSetup(): {
       ? rawDatabaseId
       : '';
   const resolvedDatabaseId =
-    sanitizedDatabaseId || (envCfg.projectId === 'klasvault' ? 'default' : undefined);
+    sanitizedDatabaseId || (effectiveCfg.projectId === 'klasvault' ? 'default' : undefined);
 
   return {
     options: {
-      apiKey: envCfg.apiKey,
-      authDomain: envCfg.authDomain,
-      projectId: envCfg.projectId,
+      apiKey: effectiveCfg.apiKey,
+      authDomain: effectiveCfg.authDomain,
+      projectId: effectiveCfg.projectId,
       storageBucket:
-        envCfg.storageBucket ||
-        (envCfg.projectId ? `${envCfg.projectId}.firebasestorage.app` : undefined),
-      messagingSenderId: envCfg.messagingSenderId || undefined,
-      appId: envCfg.appId,
+        effectiveCfg.storageBucket ||
+        (effectiveCfg.projectId ? `${effectiveCfg.projectId}.firebasestorage.app` : undefined),
+      messagingSenderId: effectiveCfg.messagingSenderId || undefined,
+      appId: effectiveCfg.appId,
     },
     databaseId: resolvedDatabaseId,
-    source: 'env',
+    source: hasEnvPrimary ? 'env' : 'applet-config',
     isValid: missingKeys.length === 0,
     missingKeys,
   };
@@ -145,7 +174,7 @@ console.info(
 function createFirestoreInstance(app: typeof firebaseApp, databaseId?: string): Firestore {
   try {
     const firestoreSettings = {
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
       localCache: persistentLocalCache({
         tabManager: persistentMultipleTabManager(),
       }),
@@ -238,9 +267,40 @@ export function formatExactError(error: unknown): string {
   return code && !lower.startsWith(code.toLowerCase()) ? `${code}: ${cleanMessage}` : cleanMessage;
 }
 
-export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+export async function signInWithGoogle(): Promise<User | null> {
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return result.user;
+  } catch (err) {
+    const code = extractFirebaseErrorCode(err);
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function completeGoogleRedirectSignIn(): Promise<User | null> {
+  try {
+    const result = await getRedirectResult(auth);
+    return result?.user ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getCurrentIdToken(forceRefresh = false): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  try {
+    return await user.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
@@ -396,27 +456,36 @@ async function diagnoseFirestoreOfflineReason(): Promise<'service_disabled' | 'd
   }
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    setFirestoreSetupNotice(null);
-  } catch (error) {
-    if (isFirestoreUnavailableError(error)) {
-      const diagnosis = await diagnoseFirestoreOfflineReason();
-      const projectId = resolvedSetup.options.projectId || 'your Firebase project';
-      if (diagnosis === 'service_disabled' || diagnosis === 'db_missing') {
-        const notice = `Cloud Firestore is not enabled yet on Firebase project "${projectId}". Open Firebase Console → Build → Firestore Database → Create database (Native mode) and publish firestore.rules to activate cloud sync.`;
-        setFirestoreSetupNotice(notice);
-        console.warn(notice);
-        return;
-      }
-      if (diagnosis === 'reachable') {
-        setFirestoreSetupNotice(null);
-        return;
-      }
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
+let connectionDiagnosticPromise: Promise<void> | null = null;
 
-void testConnection();
+export async function diagnoseFirestoreSetupOnce(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  if (connectionDiagnosticPromise) return connectionDiagnosticPromise;
+  connectionDiagnosticPromise = (async () => {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      setFirestoreSetupNotice(null);
+    } catch (error) {
+      if (isFirestoreUnavailableError(error)) {
+        const diagnosis = await diagnoseFirestoreOfflineReason();
+        const projectId = resolvedSetup.options.projectId || 'your Firebase project';
+        if (diagnosis === 'service_disabled' || diagnosis === 'db_missing') {
+          const notice = `Cloud Firestore is not enabled yet on Firebase project "${projectId}". Open Firebase Console → Build → Firestore Database → Create database (Native mode) and publish firestore.rules to activate cloud sync.`;
+          setFirestoreSetupNotice(notice);
+          console.warn(notice);
+          return;
+        }
+        if (diagnosis === 'reachable') {
+          setFirestoreSetupNotice(null);
+          return;
+        }
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          console.error('Please check your Firebase configuration.');
+        }
+      }
+    }
+  })();
+  return connectionDiagnosticPromise;
+}

@@ -59,13 +59,47 @@ async function compressDeflateRaw(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(buffer);
 }
 
+const MAX_SHARE_DECOMPRESSED_BYTES = 1024 * 1024; // 1 MB hard cap
+
 async function decompressDeflateRaw(bytes: Uint8Array): Promise<Uint8Array> {
+  if (bytes.byteLength > 256 * 1024) {
+    throw new Error('Shared course token is too large.');
+  }
   const ds = new DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
-  await writer.write(new Uint8Array(bytes));
-  await writer.close();
-  const buffer = await new Response(ds.readable).arrayBuffer();
-  return new Uint8Array(buffer);
+  const writePromise = writer
+    .write(new Uint8Array(bytes))
+    .then(() => writer.close());
+
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_SHARE_DECOMPRESSED_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error('Shared course data exceeds safe size limit.');
+        }
+        chunks.push(value);
+      }
+    }
+    await writePromise;
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
 }
 
 export async function encodeCourseShareToken(

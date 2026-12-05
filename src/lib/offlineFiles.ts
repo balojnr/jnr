@@ -1,0 +1,407 @@
+import {
+  sanitizeId,
+  type QuantLabResponse,
+  type QuizResponse,
+} from '../types/vault';
+
+export const OFFLINE_IDB_NAME = 'klasvault_user_blobs_db';
+export const OFFLINE_IDB_VERSION = 2;
+export const OFFLINE_FILES_STORE = 'files';
+export const OFFLINE_OUTBOX_STORE = 'pending_submissions';
+
+export interface OfflineFileRecord {
+  id: string;
+  ownerId: string;
+  noteId?: string;
+  blob: Blob;
+  contentText?: string;
+  fileName?: string;
+  mimeType?: string;
+  fileSize?: number;
+  savedAtMs?: number;
+}
+
+export interface OfflineCacheStats {
+  fileCount: number;
+  totalBytes: number;
+  noteIds: string[];
+}
+
+export interface CachedQuizEntry extends QuizResponse {
+  noteId: string;
+  cachedAtMs: number;
+}
+
+export interface CachedQuantEntry extends QuantLabResponse {
+  noteId: string;
+  cachedAtMs: number;
+}
+
+// In-memory fallback when IndexedDB or localStorage is unavailable (e.g. unit tests / restricted storage)
+const memoryFilesFallback = new Map<string, OfflineFileRecord>();
+const memoryQuizFallback = new Map<string, Record<string, CachedQuizEntry>>();
+const memoryQuantFallback = new Map<string, Record<string, CachedQuantEntry>>();
+
+const cacheListeners = new Set<(userId?: string) => void>();
+
+function notifyOfflineCacheChange(userId?: string): void {
+  for (const listener of cacheListeners) {
+    try {
+      listener(userId);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeOfflineCacheChanges(
+  listener: (userId?: string) => void
+): () => void {
+  cacheListeners.add(listener);
+  return () => {
+    cacheListeners.delete(listener);
+  };
+}
+
+function getSafeOwner(userId: string): string {
+  return sanitizeId(userId || 'guest', 'guest');
+}
+
+function getSafeNoteId(noteId: string): string {
+  return sanitizeId(noteId, 'note');
+}
+
+export function buildOfflineBlobKey(userId: string, noteId: string): string {
+  return `${getSafeOwner(userId)}::${getSafeNoteId(noteId)}`;
+}
+
+function extractNoteIdFromRecord(ownerId: string, record: OfflineFileRecord): string {
+  if (record.noteId && record.noteId.trim()) return record.noteId;
+  const prefix = `${getSafeOwner(ownerId)}::`;
+  return record.id.startsWith(prefix) ? record.id.slice(prefix.length) : record.id;
+}
+
+function openOfflineDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB is unavailable.'));
+      return;
+    }
+    const request = indexedDB.open(OFFLINE_IDB_NAME, OFFLINE_IDB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(OFFLINE_FILES_STORE)) {
+        db.createObjectStore(OFFLINE_FILES_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(OFFLINE_OUTBOX_STORE)) {
+        const outbox = db.createObjectStore(OFFLINE_OUTBOX_STORE, { keyPath: 'id' });
+        outbox.createIndex('ownerId', 'ownerId', { unique: false });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Unable to open IndexedDB.'));
+  });
+}
+
+export async function saveOfflineFile(
+  userId: string,
+  noteId: string,
+  blob: Blob,
+  contentText?: string,
+  meta?: { fileName?: string; mimeType?: string }
+): Promise<void> {
+  const safeOwner = getSafeOwner(userId);
+  const safeNote = getSafeNoteId(noteId);
+  const scopedId = buildOfflineBlobKey(safeOwner, safeNote);
+  const record: OfflineFileRecord = {
+    id: scopedId,
+    ownerId: safeOwner,
+    noteId: noteId || safeNote,
+    blob,
+    contentText,
+    fileName: meta?.fileName,
+    mimeType: meta?.mimeType || blob.type || undefined,
+    fileSize: blob.size,
+    savedAtMs: Date.now(),
+  };
+
+  if (typeof indexedDB === 'undefined') {
+    memoryFilesFallback.set(scopedId, record);
+    notifyOfflineCacheChange(userId);
+    return;
+  }
+
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_FILES_STORE, 'readwrite');
+      tx.objectStore(OFFLINE_FILES_STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('IndexedDB saveOfflineFile warning:', err);
+    memoryFilesFallback.set(scopedId, record);
+  }
+  notifyOfflineCacheChange(userId);
+}
+
+export async function getOfflineFile(
+  userId: string,
+  noteId: string
+): Promise<OfflineFileRecord | null> {
+  const scopedId = buildOfflineBlobKey(userId, noteId);
+  if (typeof indexedDB === 'undefined') {
+    return memoryFilesFallback.get(scopedId) || null;
+  }
+
+  try {
+    const db = await openOfflineDb();
+    const record = await new Promise<OfflineFileRecord | null>((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_FILES_STORE, 'readonly');
+      const req = tx.objectStore(OFFLINE_FILES_STORE).get(scopedId);
+      req.onsuccess = () => resolve((req.result as OfflineFileRecord | undefined) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return record || memoryFilesFallback.get(scopedId) || null;
+  } catch {
+    return memoryFilesFallback.get(scopedId) || null;
+  }
+}
+
+export async function hasOfflineFile(userId: string, noteId: string): Promise<boolean> {
+  const record = await getOfflineFile(userId, noteId);
+  return Boolean(record?.blob);
+}
+
+export async function deleteOfflineFile(userId: string, noteId: string): Promise<void> {
+  const scopedId = buildOfflineBlobKey(userId, noteId);
+  memoryFilesFallback.delete(scopedId);
+
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      const db = await openOfflineDb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(OFFLINE_FILES_STORE, 'readwrite');
+        tx.objectStore(OFFLINE_FILES_STORE).delete(scopedId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    } catch {
+      // Ignore missing entry
+    }
+  }
+  notifyOfflineCacheChange(userId);
+}
+
+async function readUserOfflineFileRecords(userId: string): Promise<OfflineFileRecord[]> {
+  const safeOwner = getSafeOwner(userId);
+  const prefix = `${safeOwner}::`;
+
+  if (typeof indexedDB === 'undefined') {
+    return Array.from(memoryFilesFallback.values()).filter(
+      (r) => r.ownerId === safeOwner || r.id.startsWith(prefix)
+    );
+  }
+
+  try {
+    const db = await openOfflineDb();
+    const allRows = await new Promise<OfflineFileRecord[]>((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_FILES_STORE, 'readonly');
+      const req = tx.objectStore(OFFLINE_FILES_STORE).getAll();
+      req.onsuccess = () => resolve((req.result as OfflineFileRecord[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+
+    const byId = new Map<string, OfflineFileRecord>();
+    for (const row of allRows) {
+      if (row.ownerId === safeOwner || row.id.startsWith(prefix)) {
+        byId.set(row.id, row);
+      }
+    }
+    for (const row of memoryFilesFallback.values()) {
+      if (row.ownerId === safeOwner || row.id.startsWith(prefix)) {
+        if (!byId.has(row.id)) byId.set(row.id, row);
+      }
+    }
+    return Array.from(byId.values());
+  } catch {
+    return Array.from(memoryFilesFallback.values()).filter(
+      (r) => r.ownerId === safeOwner || r.id.startsWith(prefix)
+    );
+  }
+}
+
+export async function listOfflineNoteIds(userId: string): Promise<string[]> {
+  const records = await readUserOfflineFileRecords(userId);
+  const ids = new Set<string>();
+  for (const r of records) {
+    if (r.blob) {
+      ids.add(extractNoteIdFromRecord(userId, r));
+    }
+  }
+  return Array.from(ids);
+}
+
+export async function getOfflineCacheStats(userId: string): Promise<OfflineCacheStats> {
+  const records = await readUserOfflineFileRecords(userId);
+  let totalBytes = 0;
+  const noteIds = new Set<string>();
+  for (const r of records) {
+    const size = r.blob?.size ?? r.fileSize ?? 0;
+    totalBytes += Math.max(0, size);
+    noteIds.add(extractNoteIdFromRecord(userId, r));
+  }
+  return {
+    fileCount: records.length,
+    totalBytes,
+    noteIds: Array.from(noteIds),
+  };
+}
+
+export async function clearOfflineFileCache(userId: string): Promise<number> {
+  const safeOwner = getSafeOwner(userId);
+  const prefix = `${safeOwner}::`;
+
+  let removed = 0;
+  for (const [key, row] of memoryFilesFallback.entries()) {
+    if (row.ownerId === safeOwner || key.startsWith(prefix)) {
+      memoryFilesFallback.delete(key);
+      removed++;
+    }
+  }
+
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      const records = await readUserOfflineFileRecords(userId);
+      if (records.length > 0) {
+        const db = await openOfflineDb();
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(OFFLINE_FILES_STORE, 'readwrite');
+          const store = tx.objectStore(OFFLINE_FILES_STORE);
+          for (const rec of records) {
+            store.delete(rec.id);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+        removed = Math.max(removed, records.length);
+      }
+    } catch (err) {
+      console.warn('IndexedDB clearOfflineFileCache warning:', err);
+    }
+  }
+
+  notifyOfflineCacheChange(userId);
+  return removed;
+}
+
+export function formatOfflineSizeMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.0 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb < 0.05) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${mb.toFixed(1)} MB`;
+}
+
+// --- Cached 5-Q Quizzes & Quant Lab Problems (per user, per note) ---
+
+function cachedQuizzesStorageKey(userId: string): string {
+  return `klasvault_${getSafeOwner(userId)}_cached_quizzes`;
+}
+
+function cachedQuantStorageKey(userId: string): string {
+  return `klasvault_${getSafeOwner(userId)}_cached_quant`;
+}
+
+function readLocalJsonMap<T>(key: string, memMap: Map<string, Record<string, T>>): Record<string, T> {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return memMap.get(key) || {};
+  }
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return memMap.get(key) || {};
+    const parsed = JSON.parse(raw) as Record<string, T>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return memMap.get(key) || {};
+  }
+}
+
+function writeLocalJsonMap<T>(
+  key: string,
+  map: Record<string, T>,
+  memMap: Map<string, Record<string, T>>
+): void {
+  memMap.set(key, map);
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(map));
+  } catch {
+    // Prune oldest cached entries if quota is tight
+    const entries = Object.entries(map).slice(-20);
+    try {
+      window.localStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
+    } catch {
+      // Keep in memory fallback
+    }
+  }
+}
+
+export function saveCachedQuiz(userId: string, noteId: string, quiz: QuizResponse): void {
+  if (!noteId || !Array.isArray(quiz.questions) || quiz.questions.length === 0) return;
+  const key = cachedQuizzesStorageKey(userId);
+  const current = readLocalJsonMap<CachedQuizEntry>(key, memoryQuizFallback);
+  current[noteId] = {
+    ...quiz,
+    noteId,
+    cachedAtMs: Date.now(),
+  };
+  writeLocalJsonMap(key, current, memoryQuizFallback);
+  notifyOfflineCacheChange(userId);
+}
+
+export function getCachedQuiz(userId: string, noteId: string): CachedQuizEntry | null {
+  if (!noteId) return null;
+  const key = cachedQuizzesStorageKey(userId);
+  const map = readLocalJsonMap<CachedQuizEntry>(key, memoryQuizFallback);
+  const entry = map[noteId];
+  return entry && Array.isArray(entry.questions) && entry.questions.length > 0 ? entry : null;
+}
+
+export function listCachedQuizNoteIds(userId: string): string[] {
+  const key = cachedQuizzesStorageKey(userId);
+  const map = readLocalJsonMap<CachedQuizEntry>(key, memoryQuizFallback);
+  return Object.keys(map).filter((id) => Boolean(map[id]?.questions?.length));
+}
+
+export function saveCachedQuantLab(userId: string, noteId: string, quant: QuantLabResponse): void {
+  if (!noteId || !quant?.problem?.prompt) return;
+  const key = cachedQuantStorageKey(userId);
+  const current = readLocalJsonMap<CachedQuantEntry>(key, memoryQuantFallback);
+  current[noteId] = {
+    ...quant,
+    noteId,
+    cachedAtMs: Date.now(),
+  };
+  writeLocalJsonMap(key, current, memoryQuantFallback);
+  notifyOfflineCacheChange(userId);
+}
+
+export function getCachedQuantLab(userId: string, noteId: string): CachedQuantEntry | null {
+  if (!noteId) return null;
+  const key = cachedQuantStorageKey(userId);
+  const map = readLocalJsonMap<CachedQuantEntry>(key, memoryQuantFallback);
+  const entry = map[noteId];
+  return entry?.problem?.prompt ? entry : null;
+}
+
+export function listCachedQuantNoteIds(userId: string): string[] {
+  const key = cachedQuantStorageKey(userId);
+  const map = readLocalJsonMap<CachedQuantEntry>(key, memoryQuantFallback);
+  return Object.keys(map).filter((id) => Boolean(map[id]?.problem?.prompt));
+}

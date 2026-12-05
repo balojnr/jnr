@@ -8,10 +8,16 @@ import {
   type QuizResultRecord,
   type StudyTodoItem,
 } from '../types/vault';
-
-const IDB_NAME = 'klasvault_user_blobs_db';
-const IDB_VERSION = 1;
-const STORE_NAME = 'files';
+import {
+  deleteOfflineFile,
+  getOfflineFile,
+  OFFLINE_FILES_STORE,
+  OFFLINE_IDB_NAME,
+  OFFLINE_IDB_VERSION,
+  OFFLINE_OUTBOX_STORE,
+  saveOfflineFile,
+  type OfflineFileRecord,
+} from './offlineFiles';
 
 const LEGACY_KEYS = [
   'docvault_library_courses_v3',
@@ -19,11 +25,22 @@ const LEGACY_KEYS = [
   'docvault_library_seeded_v3',
 ];
 
-export interface StoredFileBlob {
+export type StoredFileBlob = OfflineFileRecord;
+
+export interface PendingSubmissionRecord {
   id: string;
+  attemptId: string;
   ownerId: string;
-  blob: Blob;
-  contentText?: string;
+  noteId: string;
+  courseCode: string;
+  quizToken?: string;
+  answers: Array<number | null>;
+  localScore: number;
+  localTotal: number;
+  createdAtMs: number;
+  retryCount: number;
+  lastAttemptAtMs?: number;
+  lastError?: string;
 }
 
 function getPrefix(userId: string): string {
@@ -58,10 +75,6 @@ function assessmentsKey(userId: string): string {
   return `${getPrefix(userId)}_assessments`;
 }
 
-function blobRecordKey(userId: string, noteId: string): string {
-  return `${sanitizeId(userId || 'guest', 'guest')}::${sanitizeId(noteId, 'note')}`;
-}
-
 /**
  * Purges any legacy global trial/sample keys so zero un-scoped data can leak across accounts.
  */
@@ -80,11 +93,15 @@ export function purgeLegacyGlobalStorage(): void {
 
 function openFilesDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(IDB_NAME, IDB_VERSION);
+    const request = indexedDB.open(OFFLINE_IDB_NAME, OFFLINE_IDB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(OFFLINE_FILES_STORE)) {
+        db.createObjectStore(OFFLINE_FILES_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(OFFLINE_OUTBOX_STORE)) {
+        const outbox = db.createObjectStore(OFFLINE_OUTBOX_STORE, { keyPath: 'id' });
+        outbox.createIndex('ownerId', 'ownerId', { unique: false });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -96,61 +113,169 @@ export async function saveFileBlob(
   userId: string,
   noteId: string,
   blob: Blob,
-  contentText?: string
+  contentText?: string,
+  meta?: { fileName?: string; mimeType?: string }
 ): Promise<void> {
-  try {
-    const db = await openFilesDb();
-    const scopedId = blobRecordKey(userId, noteId);
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put({
-        id: scopedId,
-        ownerId: sanitizeId(userId || 'guest', 'guest'),
-        blob,
-        contentText,
-      });
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
-  } catch (err) {
-    console.warn('IndexedDB save warning:', err);
-  }
+  await saveOfflineFile(userId, noteId, blob, contentText, meta);
 }
 
 export async function getFileBlob(
   userId: string,
   noteId: string
 ): Promise<StoredFileBlob | null> {
+  return getOfflineFile(userId, noteId);
+}
+
+export async function deleteFileBlob(userId: string, noteId: string): Promise<void> {
+  await deleteOfflineFile(userId, noteId);
+}
+
+function outboxStorageKey(userId: string): string {
+  return `${getPrefix(userId)}_pending_submissions_fallback`;
+}
+
+function readOutboxFallback(userId: string): PendingSubmissionRecord[] {
+  try {
+    const raw = window.localStorage.getItem(outboxStorageKey(userId));
+    const parsed = raw ? (JSON.parse(raw) as PendingSubmissionRecord[]) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOutboxFallback(userId: string, records: PendingSubmissionRecord[]): void {
+  try {
+    window.localStorage.setItem(outboxStorageKey(userId), JSON.stringify(records.slice(0, 50)));
+  } catch {
+    // Ignore quota failure
+  }
+}
+
+export async function enqueuePendingSubmission(
+  input: Omit<PendingSubmissionRecord, 'id' | 'retryCount'> & { retryCount?: number }
+): Promise<PendingSubmissionRecord> {
+  const safeOwner = sanitizeId(input.ownerId || 'guest', 'guest');
+  const safeAttemptId = sanitizeId(input.attemptId, `quiz_${Date.now()}`);
+  const record: PendingSubmissionRecord = {
+    ...input,
+    id: `${safeOwner}::${safeAttemptId}`,
+    attemptId: safeAttemptId,
+    ownerId: safeOwner,
+    retryCount: input.retryCount ?? 0,
+  };
+
   try {
     const db = await openFilesDb();
-    const scopedId = blobRecordKey(userId, noteId);
-    const record = await new Promise<StoredFileBlob | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(scopedId);
-      req.onsuccess = () => resolve((req.result as StoredFileBlob | undefined) || null);
-      req.onerror = () => reject(req.error);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_OUTBOX_STORE, 'readwrite');
+      tx.objectStore(OFFLINE_OUTBOX_STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
     });
     db.close();
     return record;
   } catch {
-    return null;
+    const existing = readOutboxFallback(safeOwner).filter((r) => r.id !== record.id);
+    writeOutboxFallback(safeOwner, [record, ...existing]);
+    return record;
   }
 }
 
-export async function deleteFileBlob(userId: string, noteId: string): Promise<void> {
+export async function listPendingSubmissions(userId: string): Promise<PendingSubmissionRecord[]> {
+  const safeOwner = sanitizeId(userId || 'guest', 'guest');
+  const fallback = readOutboxFallback(safeOwner);
   try {
     const db = await openFilesDb();
-    const scopedId = blobRecordKey(userId, noteId);
+    const rows = await new Promise<PendingSubmissionRecord[]>((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_OUTBOX_STORE, 'readonly');
+      const store = tx.objectStore(OFFLINE_OUTBOX_STORE);
+      const idx = store.index('ownerId');
+      const req = idx.getAll(safeOwner);
+      req.onsuccess = () => resolve((req.result as PendingSubmissionRecord[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    const byId = new Map<string, PendingSubmissionRecord>();
+    for (const r of fallback) byId.set(r.id, r);
+    for (const r of rows) byId.set(r.id, r);
+    return Array.from(byId.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
+  } catch {
+    return fallback.sort((a, b) => a.createdAtMs - b.createdAtMs);
+  }
+}
+
+export async function removePendingSubmission(userId: string, attemptId: string): Promise<void> {
+  const safeOwner = sanitizeId(userId || 'guest', 'guest');
+  const safeAttemptId = sanitizeId(attemptId, '');
+  const scopedId = `${safeOwner}::${safeAttemptId}`;
+
+  const fallback = readOutboxFallback(safeOwner);
+  if (fallback.some((r) => r.id === scopedId)) {
+    writeOutboxFallback(
+      safeOwner,
+      fallback.filter((r) => r.id !== scopedId)
+    );
+  }
+
+  try {
+    const db = await openFilesDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(scopedId);
+      const tx = db.transaction(OFFLINE_OUTBOX_STORE, 'readwrite');
+      tx.objectStore(OFFLINE_OUTBOX_STORE).delete(scopedId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
     db.close();
   } catch {
     // Ignore missing entry
+  }
+}
+
+export async function updatePendingSubmissionError(
+  userId: string,
+  attemptId: string,
+  errorMsg: string
+): Promise<void> {
+  const safeOwner = sanitizeId(userId || 'guest', 'guest');
+  const safeAttemptId = sanitizeId(attemptId, '');
+  const scopedId = `${safeOwner}::${safeAttemptId}`;
+  const now = Date.now();
+
+  try {
+    const db = await openFilesDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_OUTBOX_STORE, 'readwrite');
+      const store = tx.objectStore(OFFLINE_OUTBOX_STORE);
+      const getReq = store.get(scopedId);
+      getReq.onsuccess = () => {
+        const existing = getReq.result as PendingSubmissionRecord | undefined;
+        if (existing) {
+          store.put({
+            ...existing,
+            retryCount: (existing.retryCount || 0) + 1,
+            lastAttemptAtMs: now,
+            lastError: errorMsg.slice(0, 300),
+          });
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    const fallback = readOutboxFallback(safeOwner);
+    const updated = fallback.map((r) =>
+      r.id === scopedId
+        ? {
+            ...r,
+            retryCount: (r.retryCount || 0) + 1,
+            lastAttemptAtMs: now,
+            lastError: errorMsg.slice(0, 300),
+          }
+        : r
+    );
+    writeOutboxFallback(safeOwner, updated);
   }
 }
 

@@ -1,17 +1,20 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Award,
   BookOpen,
   Calculator,
   Check,
+  CheckCircle2,
   Clock,
   Cloud,
   Download,
   FileText,
   Files,
   GraduationCap,
+  HardDriveDownload,
   Image as ImageIcon,
   Layers,
+  Loader2,
   Lock,
   MessageSquareText,
   Plus,
@@ -26,8 +29,10 @@ import { formatExactError } from '../lib/firebase';
 import { resolveNoteBlob } from '../lib/vaultService';
 import { buildCourseShareUrl } from '../lib/shareCourse';
 import {
+  extractSlideCountFromNote,
   formatBytes,
   formatDateMs,
+  getNoteFileTypeBadge,
   type CourseAssessment,
   type CourseFolder,
   type Flashcard,
@@ -40,7 +45,11 @@ export type LibraryFilter = 'all' | 'recent' | string;
 interface LibraryViewProps {
   storageUserId: string;
   isCloudConnected: boolean;
+  isOnline?: boolean;
   isDemoSession?: boolean;
+  offlineNoteIds?: Set<string>;
+  cachedQuizNoteIds?: Set<string>;
+  cachedQuantNoteIds?: Set<string>;
   onConnectCloud: () => void;
   onStartDemoSession?: () => void;
   courses: CourseFolder[];
@@ -72,7 +81,11 @@ function buildReadableExcerpt(markdown: string): string {
 export function LibraryView({
   storageUserId,
   isCloudConnected,
+  isOnline = true,
   isDemoSession = false,
+  offlineNoteIds,
+  cachedQuizNoteIds,
+  cachedQuantNoteIds,
   onConnectCloud,
   onStartDemoSession,
   courses,
@@ -91,16 +104,37 @@ export function LibraryView({
   onOpenGradebook,
 }: LibraryViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedCourseCode, setCopiedCourseCode] = useState<string | null>(null);
+  const [cachingNoteId, setCachingNoteId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [clockTick, setClockTick] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      setDebouncedSearchQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      setClockTick(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   const courseMap = useMemo(
     () => new Map(courses.map((c) => [c.code.toUpperCase(), c])),
     [courses]
   );
 
-  const nowMs = Date.now();
+  const nowMs = clockTick;
 
   const totalDueFlashcards = useMemo(
     () => flashcards.filter((c) => c.nextReviewAtMs <= nowMs).length,
@@ -155,7 +189,7 @@ export function LibraryView({
     return map;
   }, [courses, notes, flashcards, assessments, nowMs]);
 
-  const recentThresholdMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const recentThresholdMs = useMemo(() => nowMs - 7 * 24 * 60 * 60 * 1000, [nowMs]);
 
   const filteredNotes = useMemo(() => {
     let base = [...notes].sort((a, b) => b.createdAtMs - a.createdAtMs);
@@ -167,7 +201,7 @@ export function LibraryView({
       base = base.filter((n) => n.courseCode.toUpperCase() === filter.toUpperCase());
     }
 
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedSearchQuery.trim().toLowerCase();
     if (q) {
       base = base.filter((n) => {
         const course = courseMap.get(n.courseCode.toUpperCase());
@@ -183,7 +217,27 @@ export function LibraryView({
     }
 
     return base;
-  }, [notes, filter, searchQuery, courseMap, recentThresholdMs]);
+  }, [notes, filter, debouncedSearchQuery, courseMap, recentThresholdMs]);
+
+  const handleSaveOffline = async (note: LectureNote) => {
+    if (cachingNoteId === note.id) return;
+    setActionError(null);
+    setCachingNoteId(note.id);
+    try {
+      const resolvedBlob = await resolveNoteBlob(storageUserId, isCloudConnected, note);
+      if (!resolvedBlob) {
+        setActionError(
+          isOnline
+            ? 'Original binary file is not stored in cloud storage yet; readable text is already available offline.'
+            : 'Connect to the internet once to save this file for offline use.'
+        );
+      }
+    } catch (err) {
+      setActionError(formatExactError(err) || 'Unable to save this file offline right now.');
+    } finally {
+      setCachingNoteId((prev) => (prev === note.id ? null : prev));
+    }
+  };
 
   const handleDirectDownload = async (note: LectureNote) => {
     setActionError(null);
@@ -587,8 +641,10 @@ export function LibraryView({
                   {activeCourseStats.total > 0 && (
                     <button
                       type="button"
+                      disabled={!isOnline}
                       onClick={() => onExamCramCourse(activeCourse.code)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      title={!isOnline ? 'Connect to internet to use Exam Cram AI' : undefined}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <Layers className="w-3.5 h-3.5" />
                       <span>Exam Cram All Notes</span>
@@ -727,9 +783,9 @@ export function LibraryView({
               <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mb-5">
                 {notes.length === 0
                   ? isCloudConnected
-                    ? 'Every account starts with a clean, private space. Upload your first PDF, Word doc, text file, or whiteboard photo to get started.'
+                    ? 'Every account starts with a clean, private space. Upload your first PDF, PowerPoint (.pptx), Word doc, text file, or whiteboard photo to get started.'
                     : isDemoSession
-                    ? 'You are in an isolated local Demo Session. Upload PDFs, Word docs, text files, or photos and test AI Study Chat immediately.'
+                    ? 'You are in an isolated local Demo Session. Upload PDFs, PowerPoint slides (.pptx), Word docs, text files, or photos and test AI Study Chat immediately.'
                     : 'Sign in with Google or Email once so your notes, photos, and study chats sync across devices—or try Demo Mode right away.'
                   : 'Try clearing your search query or upload a new lecture note to this course folder.'}
               </p>
@@ -786,6 +842,13 @@ export function LibraryView({
                 const course = courseMap.get(note.courseCode.toUpperCase());
                 const excerpt = buildReadableExcerpt(note.contentText);
                 const isConfirming = confirmDeleteId === note.id;
+                const fileBadge = getNoteFileTypeBadge(note);
+                const slideCount = extractSlideCountFromNote(note);
+                const isOfflineReady = Boolean(offlineNoteIds?.has(note.id));
+                const hasCachedQuiz = Boolean(cachedQuizNoteIds?.has(note.id));
+                const hasCachedQuant = Boolean(cachedQuantNoteIds?.has(note.id));
+                const canOpenQuiz = isOnline || hasCachedQuiz;
+                const canOpenQuant = isOnline || hasCachedQuant;
 
                 return (
                   <article
@@ -797,13 +860,23 @@ export function LibraryView({
                   >
                     <div>
                       <div className="flex items-center justify-between gap-3 mb-3">
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
                           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 shrink-0">
                             <span
                               className="w-1.5 h-1.5 rounded-xs"
                               style={{ backgroundColor: course?.color || '#2563EB' }}
                             />
                             <span>{note.courseCode}</span>
+                          </span>
+
+                          <span
+                            className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono font-semibold shrink-0 ${
+                              fileBadge === 'PPTX'
+                                ? 'bg-blue-600/15 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {fileBadge}
                           </span>
 
                           {note.mastered && (
@@ -813,8 +886,21 @@ export function LibraryView({
                             </span>
                           )}
 
+                          {isOfflineReady && (
+                            <span
+                              title="Original file saved locally on this device for offline access"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>Offline Ready</span>
+                            </span>
+                          )}
+
                           <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
                             {formatDateMs(note.createdAtMs)} · {formatBytes(note.fileSize)}
+                            {slideCount !== null
+                              ? ` · ${slideCount} ${slideCount === 1 ? 'slide' : 'slides'}`
+                              : ''}
                           </span>
 
                           {isCloudConnected && (note.fileChunkCount || note.storagePath) && (
@@ -831,11 +917,27 @@ export function LibraryView({
                           className="flex items-center gap-1 shrink-0"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          {!isOfflineReady && isCloudConnected && (note.storagePath || note.fileChunkCount) && (
+                            <button
+                              type="button"
+                              disabled={!isOnline || cachingNoteId === note.id}
+                              onClick={() => void handleSaveOffline(note)}
+                              aria-label={`Save ${note.fileName} for offline reading`}
+                              title={isOnline ? 'Save file for offline use' : 'Connect to internet to cache this file'}
+                              className="p-1.5 rounded-md text-slate-400 hover:text-emerald-500 hover:bg-emerald-500/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                            >
+                              {cachingNoteId === note.id ? (
+                                <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
+                              ) : (
+                                <HardDriveDownload className="w-4 h-4" />
+                              )}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleDirectDownload(note)}
                             aria-label={`Download ${note.fileName}`}
-                            title="Download original"
+                            title={isOfflineReady ? 'Download from offline device storage' : 'Download original'}
                             className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                           >
                             <Download className="w-4 h-4" />
@@ -931,26 +1033,44 @@ export function LibraryView({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={!canOpenQuant}
                           onClick={() => onOpenPractice(note, 'quant')}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          title={
+                            !canOpenQuant
+                              ? 'Connect to internet to generate practice calculations'
+                              : hasCachedQuant && !isOnline
+                              ? 'Open cached practice calculation offline'
+                              : undefined
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           <Calculator className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                           <span>Practice Calculations</span>
                         </button>
                         <button
                           type="button"
+                          disabled={!canOpenQuiz}
                           onClick={() => onOpenPractice(note, 'quiz')}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          title={
+                            !canOpenQuiz
+                              ? 'Connect to internet to generate a new 5-Q quiz'
+                              : hasCachedQuiz && !isOnline
+                              ? 'Open cached 5-Q quiz offline'
+                              : undefined
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           <Award className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                          <span>5-Q Quiz</span>
+                          <span>5-Q Quiz{hasCachedQuiz && !isOnline ? ' (Cached)' : ''}</span>
                         </button>
                       </div>
 
                       <button
                         type="button"
+                        disabled={!isOnline}
                         onClick={() => onAskAIWithNote(note)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        title={!isOnline ? 'Connect to internet to use Ask AI' : undefined}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <MessageSquareText className="w-3.5 h-3.5" />
                         <span>Ask AI</span>

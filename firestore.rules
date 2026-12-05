@@ -261,6 +261,37 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidQuizAnswers(answers) {
+      return answers is list
+        && answers.size() <= 20
+        && (answers.size() == 0 || (answers[0] is int && answers[0] >= -1 && answers[0] <= 3));
+    }
+
+    function isValidQuizAttempt(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'noteId', 'courseCode', 'score', 'total', 'passed',
+          'verified', 'answers', 'completedAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'noteId', 'courseCode', 'score', 'total', 'passed',
+          'verified', 'answers', 'receiptSignature', 'completedAtMs', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.noteId)
+        && data.courseCode is string && data.courseCode.size() >= 1 && data.courseCode.size() <= 32
+        && data.score is int && data.score >= 0 && data.score <= 20
+        && data.total is int && data.total >= 1 && data.total <= 20
+        && data.score <= data.total
+        && data.passed is bool
+        && data.verified is bool
+        && isValidQuizAnswers(data.answers)
+        && (!('receiptSignature' in data) || (data.receiptSignature is string && data.receiptSignature.size() <= 200))
+        && data.completedAtMs is int && data.completedAtMs >= 0
+        && data.createdAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection: /users/{userId} (Strict Per-User Isolation)
     // -------------------------------------------------------------------------
@@ -471,6 +502,20 @@ service cloud.firestore {
             'courseCode', 'title', 'category', 'weightPercent', 'scorePercent', 'completed', 'dueDate', 'updatedAt'
           ]);
         allow delete: if isValidId(userId) && isValidId(assessmentId) && isOwnerUid(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/attempts/{attemptId}
+      // -----------------------------------------------------------------------
+      match /attempts/{attemptId} {
+        allow get: if isValidId(userId) && isValidId(attemptId) && isOwnerUid(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isValidId(userId) && isOwnerUid(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(attemptId)
+          && isOwnerUid(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidQuizAttempt(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
       }
     }
   }

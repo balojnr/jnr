@@ -12,23 +12,49 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatExactError } from '../lib/firebase';
+import {
+  getCachedQuantLab,
+  getCachedQuiz,
+  saveCachedQuantLab,
+  saveCachedQuiz,
+} from '../lib/offlineFiles';
 import { generateQuantLabViaApi, generateQuizViaApi, resolveNoteBlob } from '../lib/vaultService';
-import type {
-  LectureNote,
-  QuantLabResponse,
-  QuizQuestion,
+import {
+  isPptxNote,
+  type LectureNote,
+  type QuantLabResponse,
+  type QuizQuestion,
 } from '../types/vault';
 
 export type PracticeMode = 'quiz' | 'quant';
 
+export interface QuizCompletionMeta {
+  attemptId: string;
+  quizToken?: string;
+  answers: Array<number | null>;
+}
+
+export interface QuizSubmissionStatus {
+  syncStatus: 'synced' | 'pending';
+  verified: boolean;
+  score?: number;
+  total?: number;
+}
+
 interface PracticeModalProps {
   storageUserId: string;
   isCloudConnected: boolean;
+  isOnline?: boolean;
   note: LectureNote | null;
   initialMode: PracticeMode;
   courseColor?: string;
   onClose: () => void;
-  onMasterNote: (note: LectureNote, score: number, total: number) => void;
+  onMasterNote: (
+    note: LectureNote,
+    score: number,
+    total: number,
+    meta?: QuizCompletionMeta
+  ) => Promise<QuizSubmissionStatus | void> | void;
   onAskAI: (note: LectureNote) => void;
 }
 
@@ -55,6 +81,7 @@ function parseNumericInput(raw: string): number | null {
 export function PracticeModal({
   storageUserId,
   isCloudConnected,
+  isOnline = true,
   note,
   initialMode,
   courseColor = '#2563EB',
@@ -69,9 +96,13 @@ export function PracticeModal({
   const [quizStatus, setQuizStatus] = useState('Building 5-question exam quiz...');
   const [quizError, setQuizError] = useState<string | null>(null);
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
+  const [quizToken, setQuizToken] = useState<string | undefined>(undefined);
+  const [quizAttemptId, setQuizAttemptId] = useState<string>('');
   const [currentIdx, setCurrentIdx] = useState(0);
   const [answers, setAnswers] = useState<Record<number, number>>({});
   const [quizCompleted, setQuizCompleted] = useState(false);
+  const [submissionStatus, setSubmissionStatus] = useState<'idle' | 'submitting' | 'synced' | 'pending'>('idle');
+  const [verifiedScore, setVerifiedScore] = useState<{ score: number; total: number; verified: boolean } | null>(null);
 
   // Quant Lab state
   const [quantLoading, setQuantLoading] = useState(false);
@@ -84,16 +115,19 @@ export function PracticeModal({
   const [revealedSteps, setRevealedSteps] = useState(0);
   const quizRequestSeqRef = useRef(0);
   const quantRequestSeqRef = useRef(0);
+  const submittingLockRef = useRef(false);
 
   const resolveNotePayload = useCallback(async (targetNote: LectureNote) => {
     let base64Data: string | undefined;
     const text = targetNote.contentText?.trim() || '';
+    const isPptx = isPptxNote(targetNote);
     const isPlaceholderText =
-      text.length < 20 ||
-      text.startsWith('Original file "') ||
-      text.startsWith('PDF file "') ||
-      text.startsWith('Word document "') ||
-      text.startsWith('Word document saved in your private Vault');
+      !isPptx &&
+      (text.length < 20 ||
+        text.startsWith('Original file "') ||
+        text.startsWith('PDF file "') ||
+        text.startsWith('Word document "') ||
+        text.startsWith('Word document saved in your private Vault'));
     if (isPlaceholderText) {
       const blob = await resolveNoteBlob(storageUserId, isCloudConnected, targetNote);
       if (blob && blob.size <= 3 * 1024 * 1024) {
@@ -116,9 +150,29 @@ export function PracticeModal({
       setQuizLoading(true);
       setQuizError(null);
       setQuizStatus('Building 5-question exam quiz...');
+      setQuizToken(undefined);
+      setQuizAttemptId(`quiz_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
       setCurrentIdx(0);
       setAnswers({});
       setQuizCompleted(false);
+      setSubmissionStatus('idle');
+      setVerifiedScore(null);
+      submittingLockRef.current = false;
+
+      if (!isOnline) {
+        const cached = getCachedQuiz(storageUserId, targetNote.id);
+        if (cached && cached.questions.length > 0) {
+          setQuestions(cached.questions);
+          setQuizToken(cached.quizToken);
+          setQuizLoading(false);
+          return;
+        }
+        setQuizError(
+          'You are offline and no 5-Q quiz has been cached for this note yet. Connect to the internet once to generate it.'
+        );
+        setQuizLoading(false);
+        return;
+      }
 
       const timer = window.setTimeout(() => {
         if (quizRequestSeqRef.current === reqId) {
@@ -128,15 +182,26 @@ export function PracticeModal({
 
       try {
         const payload = await resolveNotePayload(targetNote);
-        const result = await generateQuizViaApi(payload);
+        const result = await generateQuizViaApi({
+          noteId: targetNote.id,
+          ...payload,
+        });
         if (quizRequestSeqRef.current !== reqId) return;
         if (!Array.isArray(result.questions) || result.questions.length === 0) {
           throw new Error('Quiz generator returned no questions. Please tap Retry Quiz.');
         }
         setQuestions(result.questions);
+        setQuizToken(result.quizToken);
+        saveCachedQuiz(storageUserId, targetNote.id, result);
       } catch (err) {
         if (quizRequestSeqRef.current !== reqId) return;
-        setQuizError(formatExactError(err) || 'Unable to generate quiz.');
+        const cached = getCachedQuiz(storageUserId, targetNote.id);
+        if (cached && cached.questions.length > 0) {
+          setQuestions(cached.questions);
+          setQuizToken(cached.quizToken);
+        } else {
+          setQuizError(formatExactError(err) || 'Unable to generate quiz.');
+        }
       } finally {
         window.clearTimeout(timer);
         if (quizRequestSeqRef.current === reqId) {
@@ -144,7 +209,7 @@ export function PracticeModal({
         }
       }
     },
-    [resolveNotePayload]
+    [isOnline, resolveNotePayload, storageUserId]
   );
 
   const loadQuantLab = useCallback(
@@ -157,6 +222,20 @@ export function PracticeModal({
       setCheckResult('idle');
       setShowHint(false);
       setRevealedSteps(0);
+
+      if (!isOnline) {
+        const cached = getCachedQuantLab(storageUserId, targetNote.id);
+        if (cached?.problem?.prompt) {
+          setQuantData(cached);
+          setQuantLoading(false);
+          return;
+        }
+        setQuantError(
+          'You are offline and no Quant Lab problem has been cached for this note yet. Connect to the internet once to generate it.'
+        );
+        setQuantLoading(false);
+        return;
+      }
 
       const timer = window.setTimeout(() => {
         if (quantRequestSeqRef.current === reqId) {
@@ -175,7 +254,7 @@ export function PracticeModal({
         if (!result?.problem || !result.problem.prompt) {
           throw new Error('Quant Lab returned an incomplete problem. Please retry.');
         }
-        setQuantData({
+        const normalized: QuantLabResponse = {
           ...result,
           formulas: Array.isArray(result.formulas) ? result.formulas : [],
           problem: {
@@ -183,10 +262,17 @@ export function PracticeModal({
             givenValues: Array.isArray(result.problem.givenValues) ? result.problem.givenValues : [],
             steps: Array.isArray(result.problem.steps) ? result.problem.steps : [],
           },
-        });
+        };
+        setQuantData(normalized);
+        saveCachedQuantLab(storageUserId, targetNote.id, normalized);
       } catch (err) {
         if (quantRequestSeqRef.current !== reqId) return;
-        setQuantError(formatExactError(err) || 'Unable to load Quant Lab.');
+        const cached = getCachedQuantLab(storageUserId, targetNote.id);
+        if (cached?.problem?.prompt) {
+          setQuantData(cached);
+        } else {
+          setQuantError(formatExactError(err) || 'Unable to load Quant Lab.');
+        }
       } finally {
         window.clearTimeout(timer);
         if (quantRequestSeqRef.current === reqId) {
@@ -194,7 +280,7 @@ export function PracticeModal({
         }
       }
     },
-    [resolveNotePayload]
+    [isOnline, resolveNotePayload, storageUserId]
   );
 
   useEffect(() => {
@@ -251,12 +337,44 @@ export function PracticeModal({
       setCurrentIdx((i) => i + 1);
       return;
     }
+    if (submittingLockRef.current || quizCompleted) return;
+    submittingLockRef.current = true;
+
     const finalScore = questions.reduce(
       (acc, q, idx) => (answers[idx] === q.correctIndex ? acc + 1 : acc),
       0
     );
+    const orderedAnswers = questions.map((_, idx) =>
+      typeof answers[idx] === 'number' ? answers[idx] : null
+    );
+    const attemptId =
+      quizAttemptId || `quiz_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
     setQuizCompleted(true);
-    onMasterNote(note, finalScore, questions.length);
+    setSubmissionStatus('submitting');
+
+    Promise.resolve(
+      onMasterNote(note, finalScore, questions.length, {
+        attemptId,
+        quizToken,
+        answers: orderedAnswers,
+      })
+    )
+      .then((res) => {
+        if (res && typeof res === 'object') {
+          setSubmissionStatus(res.syncStatus);
+          setVerifiedScore({
+            score: res.score ?? finalScore,
+            total: res.total ?? questions.length,
+            verified: res.verified,
+          });
+        } else {
+          setSubmissionStatus('synced');
+        }
+      })
+      .catch(() => {
+        setSubmissionStatus('pending');
+      });
   };
 
   const handleCheckQuantAnswer = (e: React.FormEvent) => {
@@ -380,8 +498,10 @@ export function PracticeModal({
                 <p className="text-sm text-red-600 dark:text-red-400">{quizError}</p>
                 <button
                   type="button"
+                  disabled={!isOnline}
                   onClick={() => void loadQuiz(note)}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                  title={!isOnline ? 'Connect to internet to generate a new quiz' : undefined}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Retry Quiz</span>
@@ -389,48 +509,71 @@ export function PracticeModal({
               </div>
             ) : quizCompleted ? (
               <div className="max-w-xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 text-center space-y-5">
-                {questions.length > 0 && score / questions.length >= 0.6 ? (
-                  <>
-                    <div className="mx-auto w-12 h-12 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
-                      <Award className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Note Marked as Mastered</span>
-                      </div>
-                      <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-                        Quiz Complete: <span className="font-mono tabular-nums">{score} / {questions.length}</span>
-                      </h3>
-                      <p className="text-sm text-slate-600 dark:text-slate-300">
-                        Your {note.courseCode} course readiness progress bar has been updated automatically.
+                {(() => {
+                  const displayScore = verifiedScore?.score ?? score;
+                  const displayTotal = verifiedScore?.total ?? questions.length;
+                  const displayPassed = displayTotal > 0 && displayScore / displayTotal >= 0.6;
+                  return (
+                    <>
+                      {displayPassed ? (
+                        <>
+                          <div className="mx-auto w-12 h-12 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
+                            <Award className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+                          </div>
+                          <div className="space-y-1.5">
+                            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Note Marked as Mastered</span>
+                            </div>
+                            <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+                              Quiz Complete: <span className="font-mono tabular-nums">{displayScore} / {displayTotal}</span>
+                            </h3>
+                            <p className="text-sm text-slate-600 dark:text-slate-300">
+                              Your {note.courseCode} course readiness progress bar has been updated automatically.
+                            </p>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="mx-auto w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
+                            <Award className="w-6 h-6 text-amber-600 dark:text-amber-400" />
+                          </div>
+                          <div className="space-y-1.5">
+                            <span className="text-xs font-semibold text-amber-700 dark:text-amber-300 block">
+                              Score 60%+ (3/5) to unlock Mastered
+                            </span>
+                            <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+                              Quiz Complete: <span className="font-mono tabular-nums">{displayScore} / {displayTotal}</span>
+                            </h3>
+                            <p className="text-sm text-slate-600 dark:text-slate-300">
+                              Review the note or try Quant Lab / AI Chat, then retake the quiz to master this topic.
+                            </p>
+                          </div>
+                        </>
+                      )}
+
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {submissionStatus === 'submitting'
+                          ? 'Saving and verifying your quiz answers...'
+                          : submissionStatus === 'pending'
+                          ? 'Saved safely on this device — will sync automatically when back online.'
+                          : verifiedScore?.verified
+                          ? 'Attempt verified & saved to your cloud account.'
+                          : isCloudConnected
+                          ? 'Attempt saved to your vault.'
+                          : 'Saved to this browser session.'}
                       </p>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="mx-auto w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
-                      <Award className="w-6 h-6 text-amber-600 dark:text-amber-400" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <span className="text-xs font-semibold text-amber-700 dark:text-amber-300 block">
-                        Score 60%+ (3/5) to unlock Mastered
-                      </span>
-                      <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-                        Quiz Complete: <span className="font-mono tabular-nums">{score} / {questions.length}</span>
-                      </h3>
-                      <p className="text-sm text-slate-600 dark:text-slate-300">
-                        Review the note or try Quant Lab / AI Chat, then retake the quiz to master this topic.
-                      </p>
-                    </div>
-                  </>
-                )}
+                    </>
+                  );
+                })()}
 
                 <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
                   <button
                     type="button"
+                    disabled={!isOnline}
                     onClick={() => void loadQuiz(note)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    title={!isOnline ? 'Connect to internet to generate a new quiz' : undefined}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
                     <span>New 5-Question Quiz</span>
@@ -445,11 +588,13 @@ export function PracticeModal({
                   </button>
                   <button
                     type="button"
+                    disabled={!isOnline}
                     onClick={() => {
                       onClose();
                       onAskAI(note);
                     }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    title={!isOnline ? 'Connect to internet to use Ask AI' : undefined}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                   >
                     <MessageSquareText className="w-3.5 h-3.5" />
                     <span>Discuss in AI Chat</span>
@@ -564,8 +709,10 @@ export function PracticeModal({
               <p className="text-sm text-red-600 dark:text-red-400">{quantError}</p>
               <button
                 type="button"
+                disabled={!isOnline}
                 onClick={() => void loadQuantLab(note)}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                title={!isOnline ? 'Connect to internet to generate practice calculations' : undefined}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>Retry Quant Lab</span>
@@ -583,6 +730,7 @@ export function PracticeModal({
                   </h3>
                   <button
                     type="button"
+                    disabled={!isOnline}
                     onClick={() =>
                       void loadQuantLab(
                         note,
@@ -590,7 +738,8 @@ export function PracticeModal({
                         quantData.problem.prompt
                       )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                    title={!isOnline ? 'Connect to internet to generate new numbers' : undefined}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
                     <span>New Numbers</span>
@@ -616,10 +765,12 @@ export function PracticeModal({
                           </span>
                           <button
                             type="button"
+                            disabled={!isOnline}
                             onClick={() =>
                               void loadQuantLab(note, f.name, quantData.problem.prompt)
                             }
-                            className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                            title={!isOnline ? 'Connect to internet to generate new problems' : undefined}
+                            className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
                           >
                             Practice this
                           </button>
@@ -812,6 +963,7 @@ export function PracticeModal({
                           </span>
                           <button
                             type="button"
+                            disabled={!isOnline}
                             onClick={() =>
                               void loadQuantLab(
                                 note,
@@ -819,7 +971,8 @@ export function PracticeModal({
                                 quantData.problem.prompt
                               )
                             }
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer whitespace-nowrap"
+                            title={!isOnline ? 'Connect to internet to generate another problem' : undefined}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                           >
                             <RefreshCw className="w-3.5 h-3.5" />
                             <span>Try Another Problem</span>

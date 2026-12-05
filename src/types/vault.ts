@@ -57,6 +57,7 @@ export interface LectureNote {
   lastQuizTotal?: number;
   storagePath?: string;
   fileChunkCount?: number;
+  slideCount?: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -101,6 +102,11 @@ export interface QuizResultRecord {
   score: number;
   total: number;
   completedAtMs: number;
+  answers?: Array<number | null>;
+  passed?: boolean;
+  verified?: boolean;
+  receiptSignature?: string;
+  syncStatus?: 'pending' | 'synced';
 }
 
 export interface StudyTodoItem {
@@ -192,6 +198,37 @@ export interface QuizQuestion {
 
 export interface QuizResponse {
   questions: QuizQuestion[];
+  quizToken?: string;
+}
+
+export interface SubmissionRequest {
+  attemptId: string;
+  noteId: string;
+  courseCode: string;
+  quizToken: string;
+  answers: Array<number | null>;
+}
+
+export interface SubmissionQuestionResult {
+  questionIndex: number;
+  selectedIndex: number | null;
+  correctIndex: number;
+  isCorrect: boolean;
+}
+
+export interface SubmissionReceipt {
+  attemptId: string;
+  uid: string;
+  noteId: string;
+  courseCode: string;
+  score: number;
+  total: number;
+  passed: boolean;
+  verified: boolean;
+  gradedAtMs: number;
+  deduplicated: boolean;
+  receiptSignature: string;
+  results: SubmissionQuestionResult[];
 }
 
 export interface QuantVariable {
@@ -284,6 +321,8 @@ export function sanitizeId(raw: string, fallback = 'item'): string {
 const MIME_BY_EXTENSION: Record<string, string> = {
   pdf: 'application/pdf',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  ppt: 'application/vnd.ms-powerpoint',
   txt: 'text/plain',
   log: 'text/plain',
   md: 'text/markdown',
@@ -304,6 +343,72 @@ export function inferMimeType(fileName: string, rawMime?: string): string {
   }
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
   return MIME_BY_EXTENSION[ext] || trimmed || 'application/octet-stream';
+}
+
+export function isPptxNote(note: Pick<LectureNote, 'fileName' | 'mimeType'>): boolean {
+  const lowerName = (note.fileName || '').toLowerCase();
+  const lowerMime = (note.mimeType || '').toLowerCase();
+  return (
+    lowerName.endsWith('.pptx') ||
+    lowerMime.includes('presentationml.presentation')
+  );
+}
+
+export type NoteFileBadge = 'PDF' | 'DOCX' | 'PPTX' | 'TXT' | 'MD' | 'CSV' | 'IMG' | 'FILE';
+
+export function getNoteFileTypeBadge(note: Pick<LectureNote, 'fileName' | 'mimeType'>): NoteFileBadge {
+  const ext = (note.fileName || '').split('.').pop()?.toLowerCase() || '';
+  const mime = (note.mimeType || '').toLowerCase();
+
+  if (ext === 'pptx' || mime.includes('presentationml')) return 'PPTX';
+  if (ext === 'docx' || mime.includes('wordprocessingml')) return 'DOCX';
+  if (ext === 'pdf' || mime === 'application/pdf') return 'PDF';
+  if (ext === 'csv' || mime === 'text/csv') return 'CSV';
+  if (ext === 'md' || ext === 'markdown' || mime === 'text/markdown') return 'MD';
+  if (ext === 'txt' || ext === 'log' || mime.startsWith('text/')) return 'TXT';
+  if (
+    mime.startsWith('image/') ||
+    ext === 'png' ||
+    ext === 'jpg' ||
+    ext === 'jpeg' ||
+    ext === 'webp' ||
+    ext === 'gif'
+  ) {
+    return 'IMG';
+  }
+  return 'FILE';
+}
+
+export function extractSlideCountFromNote(
+  note: Pick<LectureNote, 'slideCount' | 'contentText' | 'fileName' | 'mimeType'>
+): number | null {
+  if (!isPptxNote(note)) return null;
+  if (typeof note.slideCount === 'number' && Number.isFinite(note.slideCount) && note.slideCount > 0) {
+    return Math.round(note.slideCount);
+  }
+  const text = note.contentText || '';
+  if (!text) return null;
+
+  // Match explicit slide-count summary markers (used for image-heavy or truncated decks)
+  const summaryMatch =
+    text.match(/\[Truncated after [\d,]+ characters\s+—\s+(\d+)\s+slides?\s+total\]/i) ||
+    text.match(/PowerPoint(?:\s+deck|\s+presentation)?\s+"[^"]+"\s+\((\d+)\s+slides?\)/i);
+  if (summaryMatch) {
+    const parsed = Number(summaryMatch[1]);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+
+  // Otherwise derive from the highest/total "--- Slide N: ... ---" headers
+  const slideHeaders = Array.from(text.matchAll(/^---\s+Slide\s+(\d+):/gm));
+  if (slideHeaders.length === 0) return null;
+  let maxSlideNum = 0;
+  for (const m of slideHeaders) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n > maxSlideNum) {
+      maxSlideNum = n;
+    }
+  }
+  return maxSlideNum > 0 ? maxSlideNum : slideHeaders.length;
 }
 
 export function normalizeCourseCode(raw: string): string {

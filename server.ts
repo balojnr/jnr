@@ -3,10 +3,36 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
-import zlib from 'zlib';
 import { fileURLToPath } from 'url';
+import compression from 'compression';
 import mammoth from 'mammoth';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
+import {
+  BACKOFF_BASE_DELAYS_MS,
+  FAST_MODEL_CHAIN,
+  REASONING_MODEL_CHAIN,
+  buildThinkingConfig,
+  computeJitteredBackoffMs,
+} from './server/geminiConfig.ts';
+import {
+  verifyApiAuthMiddleware,
+} from './server/authMiddleware.ts';
+import {
+  createAiRateLimiter,
+  createCorsMiddleware,
+  createSecurityHeadersMiddleware,
+  createSubmissionRateLimiter,
+  type AuthenticatedRequest,
+} from './server/security.ts';
+import {
+  gradeAndRecordSubmission,
+  signQuizAnswerKey,
+} from './server/submissions.ts';
+import { extractDocxTextFromZipBuffer } from './server/zipSafety.ts';
+import {
+  extractPptxSlidesFromBuffer,
+  IMAGE_HEAVY_PPTX_WARNING,
+} from './src/lib/pptxParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,6 +72,7 @@ interface ChatRequestBody {
 }
 
 interface PracticeNoteRequestBody {
+  noteId?: string;
   title?: string;
   courseCode?: string;
   fileName?: string;
@@ -71,39 +98,7 @@ function getGenAIClient(): GoogleGenAI {
   });
 }
 
-const FAST_MODEL_CHAIN = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
-] as const;
-
-const REASONING_MODEL_CHAIN = [
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
-] as const;
-
-function buildThinkingConfig(
-  model: string,
-  preferredLevel: 'low' | 'medium'
-): { thinkingLevel: ThinkingLevel } | undefined {
-  if (model === 'gemini-3.1-flash-lite') {
-    return {
-      thinkingLevel: preferredLevel === 'medium' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-    };
-  }
-  if (model.startsWith('gemini-3.5') || model.startsWith('gemini-3.8')) {
-    return {
-      thinkingLevel: preferredLevel === 'medium' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-    };
-  }
-  return {
-    thinkingLevel: preferredLevel === 'medium' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-  };
-}
-
-const BACKOFF_DELAYS_MS = [1500, 3000] as const;
+// Model fallback chains, thinking config, and jittered backoff are imported from ./server/geminiConfig.ts
 
 function isModelNotFoundError(error: unknown): boolean {
   const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
@@ -187,10 +182,10 @@ async function runWithGeminiRetryAndFallback<T>(
     }
   }
 
-  // Pass 2: exponential backoff retries (1.5s, then 3s) across available models
-  while (retryIndex < BACKOFF_DELAYS_MS.length) {
+  // Pass 2: jittered exponential backoff retries across available models
+  while (retryIndex < BACKOFF_BASE_DELAYS_MS.length) {
     if (shouldAbortRetry?.()) break;
-    const waitMs = BACKOFF_DELAYS_MS[retryIndex];
+    const waitMs = computeJitteredBackoffMs(retryIndex);
     retryIndex++;
     onRetryStatus?.('Connecting to AI tutor...');
     await sleep(waitMs);
@@ -509,132 +504,29 @@ function formatVerifiedNumber(val: number, isCurrency: boolean): string {
   });
 }
 
-function cleanWordDocumentXml(xml: string): string {
-  return xml
-    .replace(/<\/w:p>/g, '\n')
-    .replace(/<w:tab\/>/g, '\t')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-/**
- * ZIP/XML fallback DOCX text extractor using built-in zlib when mammoth cannot parse a variant archive.
- */
-function extractDocxTextFromZipBuffer(buf: Buffer): string {
-  try {
-    if (buf.length < 30) return '';
-
-    // 1. Scan ZIP End of Central Directory (PK\x05\x06) from the tail
-    const searchStart = Math.max(0, buf.length - 65558);
-    let eocdOffset = -1;
-    for (let pos = buf.length - 22; pos >= searchStart; pos--) {
-      if (
-        buf[pos] === 0x50 &&
-        buf[pos + 1] === 0x4b &&
-        buf[pos + 2] === 0x05 &&
-        buf[pos + 3] === 0x06
-      ) {
-        eocdOffset = pos;
-        break;
-      }
-    }
-
-    if (eocdOffset >= 0) {
-      const cdSize = buf.readUInt32LE(eocdOffset + 12);
-      const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-      const cdEnd = Math.min(buf.length, cdOffset + cdSize);
-      let cursor = cdOffset;
-
-      while (cursor + 46 <= cdEnd) {
-        if (
-          buf[cursor] !== 0x50 ||
-          buf[cursor + 1] !== 0x4b ||
-          buf[cursor + 2] !== 0x01 ||
-          buf[cursor + 3] !== 0x02
-        ) {
-          break;
-        }
-        const compression = buf.readUInt16LE(cursor + 10);
-        const compressedSize = buf.readUInt32LE(cursor + 20);
-        const nameLen = buf.readUInt16LE(cursor + 28);
-        const extraLen = buf.readUInt16LE(cursor + 30);
-        const commentLen = buf.readUInt16LE(cursor + 32);
-        const localHeaderOffset = buf.readUInt32LE(cursor + 42);
-        const entryName = buf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
-
-        if (entryName === 'word/document.xml' && compressedSize > 0 && localHeaderOffset + 30 <= buf.length) {
-          const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
-          const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
-          const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
-          const dataEnd = dataStart + compressedSize;
-          if (dataEnd <= buf.length) {
-            const compressedSlice = buf.subarray(dataStart, dataEnd);
-            const xmlBuf =
-              compression === 0 ? compressedSlice : zlib.inflateRawSync(compressedSlice);
-            return cleanWordDocumentXml(xmlBuf.toString('utf8'));
-          }
-        }
-        cursor += 46 + nameLen + extraLen + commentLen;
-      }
-    }
-
-    // 2. Fallback: sequential Local File Header scan
-    let offset = 0;
-    while (offset + 30 <= buf.length) {
-      if (
-        buf[offset] !== 0x50 ||
-        buf[offset + 1] !== 0x4b ||
-        buf[offset + 2] !== 0x03 ||
-        buf[offset + 3] !== 0x04
-      ) {
-        break;
-      }
-      const compression = buf.readUInt16LE(offset + 8);
-      const compressedSize = buf.readUInt32LE(offset + 18);
-      const fileNameLength = buf.readUInt16LE(offset + 26);
-      const extraLength = buf.readUInt16LE(offset + 28);
-      const nameStart = offset + 30;
-      const nameEnd = nameStart + fileNameLength;
-      const entryName = buf.toString('utf8', nameStart, nameEnd);
-      const dataStart = nameEnd + extraLength;
-      const dataEnd = dataStart + compressedSize;
-
-      if (entryName === 'word/document.xml' && compressedSize > 0 && dataEnd <= buf.length) {
-        const compressedSlice = buf.subarray(dataStart, dataEnd);
-        const xmlBuf =
-          compression === 0 ? compressedSlice : zlib.inflateRawSync(compressedSlice);
-        return cleanWordDocumentXml(xmlBuf.toString('utf8'));
-      }
-
-      if (compressedSize === 0 && (buf.readUInt16LE(offset + 6) & 0x08) !== 0) {
-        break;
-      }
-      offset = dataEnd;
-    }
-  } catch {
-    // Ignore malformed zip structures
-  }
-  return '';
-}
-
 async function extractDocxTextFromBase64(base64Data: string): Promise<string> {
   try {
     const buf = Buffer.from(base64Data, 'base64');
-    if (buf.length < 30) return '';
+    if (buf.length < 30 || buf.length > 20 * 1024 * 1024) return '';
     try {
       const mammothResult = await mammoth.extractRawText({ buffer: buf });
       const cleaned = (mammothResult.value || '').replace(/\n{3,}/g, '\n\n').trim();
       if (cleaned) return cleaned;
     } catch {
-      // Fallback to raw ZIP XML extractor below
+      // Fallback to bounded streaming ZIP XML extractor below
     }
-    return extractDocxTextFromZipBuffer(buf);
+    return await extractDocxTextFromZipBuffer(buf);
+  } catch {
+    return '';
+  }
+}
+
+async function extractPptxTextFromBase64(base64Data: string, fileName?: string): Promise<string> {
+  try {
+    const buf = Buffer.from(base64Data, 'base64');
+    if (buf.length < 30 || buf.length > 20 * 1024 * 1024) return '';
+    const parsed = await extractPptxSlidesFromBuffer(buf, { fileName });
+    return parsed.contentText;
   } catch {
     return '';
   }
@@ -643,6 +535,8 @@ async function extractDocxTextFromBase64(base64Data: string): Promise<string> {
 const SERVER_MIME_BY_EXTENSION: Record<string, string> = {
   pdf: 'application/pdf',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  ppt: 'application/vnd.ms-powerpoint',
   txt: 'text/plain',
   log: 'text/plain',
   md: 'text/markdown',
@@ -735,9 +629,11 @@ async function buildSingleAttachmentParts(
 ): Promise<GeminiPart[]> {
   const parts: GeminiPart[] = [];
   const resolvedMime = inferServerMimeType(att.fileName || '', att.mimeType);
+  const lowerName = (att.fileName || '').toLowerCase();
   const isDocx =
-    resolvedMime.includes('wordprocessingml') ||
-    (att.fileName || '').toLowerCase().endsWith('.docx');
+    resolvedMime.includes('wordprocessingml') || lowerName.endsWith('.docx');
+  const isPptx =
+    resolvedMime.includes('presentationml') || lowerName.endsWith('.pptx');
 
   const header = `[Attached Lecture Note: "${att.title}" | Course: ${att.courseCode || 'General'} | File: ${att.fileName}]`;
 
@@ -755,6 +651,20 @@ async function buildSingleAttachmentParts(
       } else {
         parts.push({
           text: `${header}\n\n[Note: This Word document could not be parsed automatically because its internal XML was unreadable or password-protected.]`,
+        });
+      }
+      return parts;
+    }
+
+    if (isPptx) {
+      const pptxText = await extractPptxTextFromBase64(att.base64Data, att.fileName);
+      if (pptxText) {
+        parts.push({
+          text: `${header}\n\n${pptxText.slice(0, perNoteCharLimit)}`,
+        });
+      } else {
+        parts.push({
+          text: `${header}\n\n[${IMAGE_HEAVY_PPTX_WARNING}]`,
         });
       }
       return parts;
@@ -854,11 +764,15 @@ async function buildSingleNoteParts(
 ): Promise<GeminiPart[]> {
   const fileName = (note.fileName || 'note.txt').slice(0, 200);
   const mimeType = inferServerMimeType(fileName, note.mimeType).slice(0, 150);
-  const isDocx = mimeType.includes('wordprocessingml') || fileName.toLowerCase().endsWith('.docx');
+  const lowerName = fileName.toLowerCase();
+  const isDocx = mimeType.includes('wordprocessingml') || lowerName.endsWith('.docx');
+  const isPptx = mimeType.includes('presentationml') || lowerName.endsWith('.pptx');
 
   let resolvedText = (note.contentText || '').trim();
   if (!resolvedText && isDocx && note.base64Data) {
     resolvedText = await extractDocxTextFromBase64(note.base64Data);
+  } else if (!resolvedText && isPptx && note.base64Data) {
+    resolvedText = await extractPptxTextFromBase64(note.base64Data, fileName);
   }
 
   if (resolvedText) {
@@ -869,7 +783,7 @@ async function buildSingleNoteParts(
     ];
   }
 
-  if (!isDocx && note.base64Data && note.base64Data.trim()) {
+  if (!isDocx && !isPptx && note.base64Data && note.base64Data.trim()) {
     const safeMime = mimeType === 'application/octet-stream' ? 'application/pdf' : mimeType;
     return [
       await buildGeminiBinaryPart(safeMime, note.base64Data, fileName),
@@ -888,17 +802,73 @@ async function buildSingleNoteParts(
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
 
-  app.use(express.json({ limit: '150mb' }));
+  app.use(createSecurityHeadersMiddleware());
+  app.use(
+    compression({
+      filter: (req, res) => {
+        if (req.path === '/api/chat') return false;
+        return compression.filter(req, res);
+      },
+    })
+  );
+  app.use('/api', createCorsMiddleware());
+
+  const aiRateLimiter = createAiRateLimiter();
+  const submissionRateLimiter = createSubmissionRateLimiter();
+  app.use(
+    [
+      '/api/extract',
+      '/api/quiz',
+      '/api/quant-lab',
+      '/api/solve-math',
+      '/api/study-plan',
+      '/api/chat',
+      '/api/submissions',
+    ],
+    verifyApiAuthMiddleware
+  );
+  app.use(
+    ['/api/extract', '/api/quiz', '/api/quant-lab', '/api/solve-math', '/api/study-plan', '/api/chat'],
+    aiRateLimiter
+  );
+
+  const parseSmallJson = express.json({ limit: '2mb' });
+  const parseMediumJson = express.json({ limit: '6mb' });
+  const parseUploadJson = express.json({ limit: '22mb' });
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/extract' || req.path === '/api/chat') {
+      parseUploadJson(req, res, next);
+    } else if (
+      req.path === '/api/quiz' ||
+      req.path === '/api/quant-lab' ||
+      req.path === '/api/solve-math'
+    ) {
+      parseMediumJson(req, res, next);
+    } else {
+      parseSmallJson(req, res, next);
+    }
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    const mem = process.memoryUsage();
+    res.json({
+      ok: true,
+      uptimeSec: Math.round(process.uptime()),
+      heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
+    });
   });
 
   /**
    * Extracts clean title, readable lecture text, and topic keywords for newly published library files.
    */
   app.post('/api/extract', async (req: Request, res: Response) => {
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableFinished) clientClosed = true;
+    });
     try {
       const body = req.body as ExtractRequestBody;
       const fileName = (body.fileName || 'Lecture Note').slice(0, 200);
@@ -912,12 +882,17 @@ async function startServer() {
         return;
       }
 
+      const lowerName = fileName.toLowerCase();
       const isDocx =
-        mimeType.includes('wordprocessingml') || fileName.toLowerCase().endsWith('.docx');
+        mimeType.includes('wordprocessingml') || lowerName.endsWith('.docx');
+      const isPptx =
+        mimeType.includes('presentationml') || lowerName.endsWith('.pptx');
 
       let resolvedText = contentText.trim();
       if (!resolvedText && isDocx && base64Data.trim()) {
         resolvedText = await extractDocxTextFromBase64(base64Data);
+      } else if (!resolvedText && isPptx && base64Data.trim()) {
+        resolvedText = await extractPptxTextFromBase64(base64Data, fileName);
       }
 
       const fallbackTitle =
@@ -929,6 +904,15 @@ async function startServer() {
           topics: [],
           contentText:
             'Word document saved in your private Vault. No plain XML text could be extracted automatically (the file may be scanned or password-protected).',
+        });
+        return;
+      }
+
+      if (isPptx && !resolvedText) {
+        res.json({
+          title: fallbackTitle.slice(0, 160),
+          topics: [],
+          contentText: `PowerPoint presentation "${fileName}" saved in your Private Vault. ${IMAGE_HEAVY_PPTX_WARNING}`,
         });
         return;
       }
@@ -952,28 +936,32 @@ async function startServer() {
             resolvedText.slice(0, 16000),
           ].join('\n');
 
-          const response = await runWithGeminiRetryAndFallback((model, disableThinking) =>
-            ai.models.generateContent({
-              model,
-              contents: metadataPrompt,
-              config: {
-                thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
-                systemInstruction:
-                  'Generate an accurate, concise lecture title and 3-4 topic tags.',
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    topics: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
+          const response = await runWithGeminiRetryAndFallback(
+            (model, disableThinking) =>
+              ai.models.generateContent({
+                model,
+                contents: metadataPrompt,
+                config: {
+                  thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
+                  systemInstruction:
+                    'Generate an accurate, concise lecture title and 3-4 topic tags.',
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      topics: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
                     },
+                    required: ['title', 'topics'],
                   },
-                  required: ['title', 'topics'],
                 },
-              },
-            })
+              }),
+            undefined,
+            FAST_MODEL_CHAIN,
+            () => clientClosed
           );
 
           const parsed = parseGeminiJson<Record<string, unknown>>(response.text, 'note metadata');
@@ -1008,29 +996,33 @@ async function startServer() {
         const binaryPart = await buildGeminiBinaryPart(safeInlineMime, base64Data, fileName);
         const parts: GeminiPart[] = [binaryPart, { text: prompt }];
 
-        const response = await runWithGeminiRetryAndFallback((model, disableThinking) =>
-          ai.models.generateContent({
-            model,
-            contents: { parts },
-            config: {
-              thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
-              systemInstruction:
-                'Transcribe and index university lecture files accurately without omitting formulas, definitions, or examples.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  topics: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
+        const response = await runWithGeminiRetryAndFallback(
+          (model, disableThinking) =>
+            ai.models.generateContent({
+              model,
+              contents: { parts },
+              config: {
+                thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
+                systemInstruction:
+                  'Transcribe and index university lecture files accurately without omitting formulas, definitions, or examples.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    topics: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                    contentText: { type: Type.STRING },
                   },
-                  contentText: { type: Type.STRING },
+                  required: ['title', 'topics', 'contentText'],
                 },
-                required: ['title', 'topics', 'contentText'],
               },
-            },
-          })
+            }),
+          undefined,
+          FAST_MODEL_CHAIN,
+          () => clientClosed
         );
 
         const parsed = parseGeminiJson<Record<string, unknown>>(response.text, 'note transcription');
@@ -1068,6 +1060,10 @@ async function startServer() {
    * Generates a 5-question multiple-choice exam quiz grounded in a specific lecture note.
    */
   app.post('/api/quiz', async (req: Request, res: Response) => {
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableFinished) clientClosed = true;
+    });
     try {
       const body = req.body as PracticeNoteRequestBody;
       if (!body.contentText?.trim() && !body.base64Data?.trim()) {
@@ -1084,40 +1080,44 @@ async function startServer() {
 
       const parts = await buildSingleNoteParts(body, prompt);
 
-      const response = await runWithGeminiRetryAndFallback((model, disableThinking) =>
-        ai.models.generateContent({
-          model,
-          contents: { parts },
-          config: {
-            thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
-            systemInstruction:
-              'You are a university exam coach creating rigorous, fair, accurate 5-question quizzes directly grounded in the provided lecture note.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                questions: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      id: { type: Type.STRING },
-                      question: { type: Type.STRING },
-                      options: {
-                        type: Type.ARRAY,
-                        items: { type: Type.STRING },
+      const response = await runWithGeminiRetryAndFallback(
+        (model, disableThinking) =>
+          ai.models.generateContent({
+            model,
+            contents: { parts },
+            config: {
+              thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
+              systemInstruction:
+                'You are a university exam coach creating rigorous, fair, accurate 5-question quizzes directly grounded in the provided lecture note.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  questions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        id: { type: Type.STRING },
+                        question: { type: Type.STRING },
+                        options: {
+                          type: Type.ARRAY,
+                          items: { type: Type.STRING },
+                        },
+                        correctIndex: { type: Type.INTEGER },
+                        explanation: { type: Type.STRING },
                       },
-                      correctIndex: { type: Type.INTEGER },
-                      explanation: { type: Type.STRING },
+                      required: ['id', 'question', 'options', 'correctIndex', 'explanation'],
                     },
-                    required: ['id', 'question', 'options', 'correctIndex', 'explanation'],
                   },
                 },
+                required: ['questions'],
               },
-              required: ['questions'],
             },
-          },
-        })
+          }),
+        undefined,
+        FAST_MODEL_CHAIN,
+        () => clientClosed
       );
 
       const parsed = parseGeminiJson<{
@@ -1148,10 +1148,66 @@ async function startServer() {
           };
         });
 
-      res.json({ questions });
+      const authUser = (req as AuthenticatedRequest).authUser;
+      const quizToken = signQuizAnswerKey({
+        uid: authUser?.uid || 'guest',
+        noteId: (body.noteId || body.title || 'note').slice(0, 128),
+        courseCode: (body.courseCode || 'GENERAL').slice(0, 32),
+        correctIndices: questions.map((q) => q.correctIndex),
+      });
+
+      res.json({ questions, quizToken });
     } catch (error) {
       const formatted = formatGeminiError(error);
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  /**
+   * Authoritative, idempotent quiz submission grading endpoint.
+   * Re-computes scores from the signed quizToken and deduplicates retries by (uid, attemptId).
+   */
+  app.post('/api/submissions', submissionRateLimiter, (req: Request, res: Response) => {
+    const authUser = (req as AuthenticatedRequest).authUser;
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = req.body as {
+      attemptId?: string;
+      noteId?: string;
+      courseCode?: string;
+      quizToken?: string;
+      answers?: Array<number | null>;
+    };
+
+    if (
+      typeof body.attemptId !== 'string' ||
+      typeof body.noteId !== 'string' ||
+      typeof body.quizToken !== 'string' ||
+      !Array.isArray(body.answers)
+    ) {
+      res.status(400).json({
+        error: 'attemptId, noteId, quizToken, and answers are required for quiz submission.',
+      });
+      return;
+    }
+
+    try {
+      const receipt = gradeAndRecordSubmission({
+        uid: authUser.uid,
+        isGuest: authUser.isGuest,
+        attemptId: body.attemptId,
+        noteId: body.noteId,
+        courseCode: body.courseCode,
+        quizToken: body.quizToken,
+        answers: body.answers,
+      });
+      res.json(receipt);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to grade quiz submission.';
+      res.status(400).json({ error: msg });
     }
   });
 
@@ -1160,6 +1216,10 @@ async function startServer() {
    * with new numbers, and provides a step-by-step walkthrough solution.
    */
   app.post('/api/quant-lab', async (req: Request, res: Response) => {
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableFinished) clientClosed = true;
+    });
     try {
       const body = req.body as PracticeNoteRequestBody;
       if (!body.contentText?.trim() && !body.base64Data?.trim()) {
@@ -1278,7 +1338,8 @@ async function startServer() {
           },
         }),
         undefined,
-        REASONING_MODEL_CHAIN
+        REASONING_MODEL_CHAIN,
+        () => clientClosed
       );
 
       const parsed = parseGeminiJson<{
@@ -1319,6 +1380,10 @@ async function startServer() {
    * AI Step-by-Step Math & Equation Solver (supports typed expressions or photo uploads).
    */
   app.post('/api/solve-math', async (req: Request, res: Response) => {
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableFinished) clientClosed = true;
+    });
     try {
       const body = req.body as {
         expressionText?: string;
@@ -1399,7 +1464,8 @@ async function startServer() {
           },
         }),
         undefined,
-        REASONING_MODEL_CHAIN
+        REASONING_MODEL_CHAIN,
+        () => clientClosed
       );
 
       const parsed = parseGeminiJson<{
@@ -1452,6 +1518,10 @@ async function startServer() {
    * AI Study Schedule Builder: turns unmastered lecture notes & exam dates into a daily To-Do plan.
    */
   app.post('/api/study-plan', async (req: Request, res: Response) => {
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableFinished) clientClosed = true;
+    });
     try {
       const body = req.body as {
         examDate?: string;
@@ -1505,49 +1575,53 @@ async function startServer() {
         noteContext,
       ].join('\n');
 
-      const response = await runWithGeminiRetryAndFallback((model, disableThinking) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
-            systemInstruction:
-              'You are an encouraging academic coach building focused, realistic daily study schedules.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                planSummary: { type: Type.STRING },
-                tasks: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      title: { type: Type.STRING },
-                      notes: { type: Type.STRING },
-                      courseCode: { type: Type.STRING },
-                      noteId: { type: Type.STRING },
-                      noteTitle: { type: Type.STRING },
-                      scheduledDate: { type: Type.STRING },
-                      timeSlot: { type: Type.STRING },
-                      durationMinutes: { type: Type.INTEGER },
-                      priority: { type: Type.STRING },
+      const response = await runWithGeminiRetryAndFallback(
+        (model, disableThinking) =>
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
+              systemInstruction:
+                'You are an encouraging academic coach building focused, realistic daily study schedules.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  planSummary: { type: Type.STRING },
+                  tasks: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        notes: { type: Type.STRING },
+                        courseCode: { type: Type.STRING },
+                        noteId: { type: Type.STRING },
+                        noteTitle: { type: Type.STRING },
+                        scheduledDate: { type: Type.STRING },
+                        timeSlot: { type: Type.STRING },
+                        durationMinutes: { type: Type.INTEGER },
+                        priority: { type: Type.STRING },
+                      },
+                      required: [
+                        'title',
+                        'notes',
+                        'scheduledDate',
+                        'timeSlot',
+                        'durationMinutes',
+                        'priority',
+                      ],
                     },
-                    required: [
-                      'title',
-                      'notes',
-                      'scheduledDate',
-                      'timeSlot',
-                      'durationMinutes',
-                      'priority',
-                    ],
                   },
                 },
+                required: ['planSummary', 'tasks'],
               },
-              required: ['planSummary', 'tasks'],
             },
-          },
-        })
+          }),
+        undefined,
+        FAST_MODEL_CHAIN,
+        () => clientClosed
       );
 
       const parsed = parseGeminiJson<{
@@ -1751,15 +1825,48 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+      plugins: [
+        {
+          name: 'disable-hmr-client-ws',
+          enforce: 'post',
+          transform(code: string, id: string) {
+            if (id.endsWith('vite/dist/client/client.mjs') || id.includes('@vite/client')) {
+              return {
+                code: code.replace(
+                  'transport.connect(createHMRHandler(handleMessage));',
+                  '/* Vite HMR WebSocket disabled */'
+                ),
+                map: null,
+              };
+            }
+            return undefined;
+          },
+        },
+      ],
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      const assetsDir = path.join(distDir, 'assets');
+      if (fs.existsSync(assetsDir)) {
+        app.use(
+          '/assets',
+          express.static(assetsDir, {
+            maxAge: '365d',
+            immutable: true,
+          })
+        );
+      }
+      app.get(['/sw.js', '/manifest.json'], (_req: Request, res: Response, next: NextFunction) => {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        next();
+      });
+      app.use(express.static(distDir, { maxAge: '5m' }));
       app.get('*', (_req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }

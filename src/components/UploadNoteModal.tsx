@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDropzone, type FileRejection } from 'react-dropzone';
 import { FileText, Loader2, MessageSquareText, Upload, X } from 'lucide-react';
 import { formatExactError } from '../lib/firebase';
-import { processFileForUpload } from '../lib/fileProcessor';
+import { isLegacyPptFile, LEGACY_PPT_ERROR, processFileForUpload } from '../lib/fileProcessor';
 import { extractNoteViaApi } from '../lib/vaultService';
 import {
   formatBytes,
@@ -25,6 +25,8 @@ interface UploadNoteModalProps {
     title: string;
     topics: string[];
     contentText: string;
+    slideCount?: number;
+    warning?: string;
     signal?: AbortSignal;
     onMilestone?: (pct: number, status?: string) => void;
   }) => Promise<LectureNote>;
@@ -34,6 +36,7 @@ interface UploadNoteModalProps {
 const ALLOWED_EXTENSIONS = new Set([
   'pdf',
   'docx',
+  'pptx',
   'txt',
   'md',
   'markdown',
@@ -107,13 +110,24 @@ export function UploadNoteModal({
   const onDrop = useCallback(
     (accepted: File[], rejections: FileRejection[]) => {
       setError(null);
+      const validAccepted: File[] = [];
       const rescued: File[] = [];
       let rejectedMsg: string | null = null;
+
+      for (const file of accepted) {
+        if (isLegacyPptFile(file)) {
+          rejectedMsg = LEGACY_PPT_ERROR;
+        } else {
+          validAccepted.push(file);
+        }
+      }
 
       for (const rej of rejections) {
         const candidate = rej.file;
         const ext = candidate.name.split('.').pop()?.toLowerCase() || '';
-        if (ALLOWED_EXTENSIONS.has(ext) && candidate.size <= VAULT_LIMITS.MAX_FILE_BYTES) {
+        if (isLegacyPptFile(candidate)) {
+          rejectedMsg = LEGACY_PPT_ERROR;
+        } else if (ALLOWED_EXTENSIONS.has(ext) && candidate.size <= VAULT_LIMITS.MAX_FILE_BYTES) {
           rescued.push(candidate);
         } else if (!rejectedMsg) {
           rejectedMsg =
@@ -121,7 +135,7 @@ export function UploadNoteModal({
         }
       }
 
-      const combined = [...accepted, ...rescued];
+      const combined = [...validAccepted, ...rescued];
       if (combined.length > 0) {
         appendValidFiles(combined);
       }
@@ -139,6 +153,7 @@ export function UploadNoteModal({
     accept: {
       'application/pdf': ['.pdf'],
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['.pptx'],
       'text/plain': ['.txt', '.md', '.csv'],
       'text/markdown': ['.md'],
       'image/png': ['.png'],
@@ -192,21 +207,24 @@ export function UploadNoteModal({
         setStatusText('Indexing note...');
         let extractedTitle = finalTitle;
         let extractedTopics: string[] = [];
-        try {
-          setUploadProgress(75);
-          const extracted = await extractNoteViaApi(
-            {
-              fileName: file.name,
-              mimeType: 'text/markdown',
-              title: cleanTitle || undefined,
-              contentText: cleanBody,
-            },
-            controller.signal
-          );
-          extractedTitle = cleanTitle || extracted.title || finalTitle;
-          extractedTopics = extracted.topics || [];
-        } catch (aiErr) {
-          if (aiErr instanceof DOMException && aiErr.name === 'AbortError') throw aiErr;
+        const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+        if (isOnlineNow) {
+          try {
+            setUploadProgress(75);
+            const extracted = await extractNoteViaApi(
+              {
+                fileName: file.name,
+                mimeType: 'text/markdown',
+                title: cleanTitle || undefined,
+                contentText: cleanBody,
+              },
+              controller.signal
+            );
+            extractedTitle = cleanTitle || extracted.title || finalTitle;
+            extractedTopics = extracted.topics || [];
+          } catch (aiErr) {
+            if (aiErr instanceof DOMException && aiErr.name === 'AbortError') throw aiErr;
+          }
         }
 
         setStatusText(
@@ -300,30 +318,38 @@ export function UploadNoteModal({
           let finalTopics: string[] = [];
           let finalBody = processed.contentText || '';
 
-          // 75%: AI processing (text-only for PDF/DOCX/TXT, <500KB JPEG for images)
-          setRealMilestone(75, 'Processing with AI & saving...');
+          // 75%: AI processing (skipped immediately if offline; client-side extraction already completed)
+          const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+          if (isOnlineNow) {
+            setRealMilestone(75, 'Processing with AI & saving...');
 
-          try {
-            const extracted = await extractNoteViaApi(
-              {
-                fileName: processed.file.name,
-                mimeType: processed.mimeType,
-                title: customSingleTitle || undefined,
-                contentText: processed.contentText,
-                base64Data: processed.base64Data,
-              },
-              fileController.signal
-            );
+            try {
+              const extracted = await extractNoteViaApi(
+                {
+                  fileName: processed.file.name,
+                  mimeType: processed.mimeType,
+                  title: customSingleTitle || undefined,
+                  contentText: processed.contentText,
+                  base64Data: processed.base64Data,
+                },
+                fileController.signal
+              );
 
-            finalTitle = customSingleTitle || extracted.title || finalTitle;
-            finalTopics = extracted.topics || [];
-            finalBody = extracted.contentText || finalBody || `Saved "${processed.file.name}".`;
-          } catch (aiErr) {
-            if (aiErr instanceof DOMException && aiErr.name === 'AbortError') throw aiErr;
-            if (!processed.contentText || processed.contentText.trim().length < 20) {
-              throw aiErr;
+              finalTitle = customSingleTitle || extracted.title || finalTitle;
+              finalTopics = extracted.topics || [];
+              finalBody = extracted.contentText || finalBody || `Saved "${processed.file.name}".`;
+            } catch (aiErr) {
+              if (aiErr instanceof DOMException && aiErr.name === 'AbortError') throw aiErr;
+              if (!processed.contentText || processed.contentText.trim().length < 20) {
+                throw aiErr;
+              }
+              // Already extracted readable text locally; continue saving cleanly
             }
-            // Already extracted readable text locally; continue saving cleanly
+          } else {
+            setRealMilestone(75, 'Saving offline on this device...');
+            finalBody =
+              finalBody ||
+              `Original file "${processed.file.name}" saved locally for offline viewing.`;
           }
 
           const saved = await onPublish({
@@ -332,6 +358,8 @@ export function UploadNoteModal({
             title: finalTitle,
             topics: finalTopics,
             contentText: finalBody,
+            slideCount: processed.slideCount,
+            warning: processed.warning,
             signal: fileController.signal,
             onMilestone: (pct, msg) => {
               if (pct >= 75) {
@@ -433,7 +461,7 @@ export function UploadNoteModal({
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              Upload Files (PDF / DOCX / Photo)
+              Upload Files (PDF / DOCX / PPTX / Photo)
             </button>
             <button
               type="button"
@@ -468,10 +496,10 @@ export function UploadNoteModal({
                     ? 'Drop lecture files here'
                     : selectedFiles.length > 0
                     ? 'Drop more files or click to add'
-                    : 'Drop PDF, Word doc, text, or board photos'}
+                    : 'Drop PDF, PowerPoint (.pptx), Word doc, text, or board photos'}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Supports multi-file upload: PDF, DOCX, TXT, MD, PNG, JPG up to 10 MB each
+                  Supports multi-file upload: PDF, DOCX, PPTX, TXT, MD, PNG, JPG up to 10 MB each
                 </p>
               </div>
 

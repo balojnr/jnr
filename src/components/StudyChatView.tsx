@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatExactError } from '../lib/firebase';
+import { isLegacyPptFile, LEGACY_PPT_ERROR } from '../lib/fileProcessor';
 import { streamStudyChat } from '../lib/vaultService';
 import {
   formatBytes,
@@ -56,6 +57,7 @@ interface StudyChatViewProps {
   draftPrompt?: string | null;
   onConsumeDraftPrompt?: () => void;
   isCloudConnected?: boolean;
+  isOnline?: boolean;
   onStreamingChange?: (streaming: boolean) => void;
   onSaveResponseAsNote?: (assistantText: string, attachments: ChatAttachment[]) => Promise<void> | void;
   onCreateFlashcardFromResponse?: (
@@ -94,6 +96,7 @@ export function StudyChatView({
   draftPrompt,
   onConsumeDraftPrompt,
   isCloudConnected = false,
+  isOnline = true,
   onStreamingChange,
   onSaveResponseAsNote,
   onCreateFlashcardFromResponse,
@@ -207,6 +210,10 @@ export function StudyChatView({
   }, [libraryNotes, pickerSearch]);
 
   const sendMessage = async (textOverride?: string, forceAbortCurrent = false) => {
+    if (!isOnline) {
+      setError('You are offline. Saved study conversations are readable, and Ask AI will resume once you reconnect.');
+      return;
+    }
     const prompt = (textOverride ?? input).trim();
     if (!prompt) return;
     if (streaming) {
@@ -310,6 +317,7 @@ export function StudyChatView({
     const allowedExts = new Set([
       'pdf',
       'docx',
+      'pptx',
       'txt',
       'md',
       'markdown',
@@ -319,13 +327,16 @@ export function StudyChatView({
       'jpeg',
       'webp',
     ]);
+    const hasLegacyPpt = selected.some((f) => isLegacyPptFile(f));
     const valid = selected.filter((f) => {
+      if (isLegacyPptFile(f)) return false;
       const ext = f.name.split('.').pop()?.toLowerCase() || '';
       const mimeOk =
         f.type.startsWith('image/') ||
         f.type.startsWith('text/') ||
         f.type === 'application/pdf' ||
-        f.type.includes('wordprocessingml');
+        f.type.includes('wordprocessingml') ||
+        f.type.includes('presentationml.presentation');
       return (
         f.size > 0 &&
         f.size <= VAULT_LIMITS.MAX_FILE_BYTES &&
@@ -336,14 +347,16 @@ export function StudyChatView({
     const skippedEmpty = selected.filter((f) => f.size === 0).length;
     const skippedUnsupported = selected.length - valid.length - skippedOversized - skippedEmpty;
 
-    if (skippedOversized > 0) {
+    if (hasLegacyPpt) {
+      setError(LEGACY_PPT_ERROR);
+    } else if (skippedOversized > 0) {
       setError(
         `${skippedOversized} ${skippedOversized === 1 ? 'file was' : 'files were'} skipped because files must be ${Math.round(VAULT_LIMITS.MAX_FILE_BYTES / (1024 * 1024))} MB or smaller.`
       );
     } else if (skippedEmpty > 0) {
       setError('Empty 0-byte files cannot be attached.');
     } else if (skippedUnsupported > 0) {
-      setError('Only PDF, DOCX, TXT, MD, CSV, PNG, JPG, and WEBP files can be attached.');
+      setError('Only PDF, DOCX, PPTX, TXT, MD, CSV, PNG, JPG, and WEBP files can be attached.');
     } else {
       setError(null);
     }
@@ -453,7 +466,7 @@ export function StudyChatView({
             Drop files to attach to AI Study Chat
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            PDF, DOCX, TXT, MD, PNG, JPG supported
+            PDF, DOCX, PPTX, TXT, MD, PNG, JPG supported
           </p>
         </div>
       )}
@@ -667,7 +680,7 @@ export function StudyChatView({
                   <span>Attach File from Device</span>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Upload PDFs, Word docs, or photos of handwritten notes.
+                  Upload PDFs, PowerPoint slides (.pptx), Word docs, or photos of handwritten notes.
                 </p>
               </button>
             </div>
@@ -833,7 +846,7 @@ export function StudyChatView({
       )}
 
       {/* Starter Chips (shown when notes are attached) */}
-      {attachedNotes.length > 0 && !streaming && (
+      {attachedNotes.length > 0 && !streaming && isOnline && (
         <div className="flex items-center gap-2 overflow-x-auto pb-2.5 shrink-0">
           {starterChips.map((chip) => (
             <button
@@ -1036,6 +1049,7 @@ export function StudyChatView({
 
         <textarea
           rows={2}
+          disabled={!isOnline}
           value={input}
           onChange={(e) => handleInputChange(e.target.value)}
           onKeyDown={(e) => {
@@ -1044,8 +1058,12 @@ export function StudyChatView({
               void sendMessage();
             }
           }}
-          placeholder="Ask anything about your notes... (Tip: type @ to multi-select notes or entire courses)"
-          className="w-full px-2 py-1 text-sm bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none resize-none"
+          placeholder={
+            isOnline
+              ? 'Ask anything about your notes... (Tip: type @ to multi-select notes or entire courses)'
+              : 'Offline Mode — saved chats stay readable above. Connect to internet to use Ask AI.'
+          }
+          className="w-full px-2 py-1 text-sm bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none resize-none disabled:opacity-60"
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -1054,7 +1072,7 @@ export function StudyChatView({
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".pdf,.docx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,text/csv,image/png,image/jpeg,image/webp"
+              accept=".pdf,.docx,.pptx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain,text/markdown,text/csv,image/png,image/jpeg,image/webp"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
@@ -1066,9 +1084,9 @@ export function StudyChatView({
 
             <button
               type="button"
-              disabled={attachingFiles}
+              disabled={!isOnline || attachingFiles}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
             >
               {attachingFiles ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400" />
@@ -1100,9 +1118,10 @@ export function StudyChatView({
           ) : (
             <button
               type="button"
-              disabled={!input.trim()}
+              disabled={!isOnline || !input.trim()}
               onClick={() => void sendMessage()}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 transition-colors cursor-pointer"
+              title={!isOnline ? 'Connect to internet to use Ask AI' : undefined}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Send</span>

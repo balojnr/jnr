@@ -3,6 +3,7 @@ import {
   Award,
   Calculator,
   Check,
+  CheckCircle2,
   Cloud,
   Download,
   Edit3,
@@ -16,8 +17,10 @@ import {
 import { formatExactError } from '../lib/firebase';
 import { resolveNoteBlob } from '../lib/vaultService';
 import {
+  extractSlideCountFromNote,
   formatBytes,
   formatDateMs,
+  getNoteFileTypeBadge,
   normalizeCourseCode,
   VAULT_LIMITS,
   type LectureNote,
@@ -28,6 +31,10 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 interface DocumentReaderModalProps {
   storageUserId: string;
   isCloudConnected: boolean;
+  isOnline?: boolean;
+  isOfflineReady?: boolean;
+  hasCachedQuiz?: boolean;
+  hasCachedQuant?: boolean;
   note: LectureNote | null;
   courseColor?: string;
   onClose: () => void;
@@ -49,6 +56,10 @@ interface DocumentReaderModalProps {
 export function DocumentReaderModal({
   storageUserId,
   isCloudConnected,
+  isOnline = true,
+  isOfflineReady = false,
+  hasCachedQuiz = false,
+  hasCachedQuant = false,
   note,
   courseColor = '#2563EB',
   onClose,
@@ -160,6 +171,8 @@ export function DocumentReaderModal({
   const isPdf =
     note.mimeType === 'application/pdf' || note.fileName.toLowerCase().endsWith('.pdf');
   const isImage = note.mimeType.startsWith('image/');
+  const fileBadge = getNoteFileTypeBadge(note);
+  const slideCount = extractSlideCountFromNote(note);
   const hasBinaryViewer = Boolean((isPdf || isImage) && originalBlobUrl);
   const downloadHref = originalBlobUrl || fallbackTextUrl;
   const baseName = (note.fileName || note.title || 'note').replace(/\.[^/.]+$/, '');
@@ -213,10 +226,28 @@ export function DocumentReaderModal({
                 />
                 <span>{note.courseCode}</span>
               </span>
+              <span
+                className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono font-semibold shrink-0 ${
+                  fileBadge === 'PPTX'
+                    ? 'bg-blue-600/15 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {fileBadge}
+              </span>
               {note.mastered && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
                   <Award className="w-3 h-3" />
                   <span>Mastered</span>
+                </span>
+              )}
+              {(isOfflineReady || Boolean(originalBlobUrl)) && (
+                <span
+                  title="Original file cached locally on this device for offline viewing & download"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0"
+                >
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>Offline Ready</span>
                 </span>
               )}
               {fileSyncedToCloud && (
@@ -229,7 +260,11 @@ export function DocumentReaderModal({
                 </span>
               )}
               <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
-                {note.fileName} · {formatBytes(note.fileSize)} · {formatDateMs(note.createdAtMs)}
+                {note.fileName} · {formatBytes(note.fileSize)}
+                {slideCount !== null
+                  ? ` · ${slideCount} ${slideCount === 1 ? 'slide' : 'slides'}`
+                  : ''}{' '}
+                · {formatDateMs(note.createdAtMs)}
               </span>
             </div>
             <h2
@@ -268,11 +303,17 @@ export function DocumentReaderModal({
 
             <button
               type="button"
+              disabled={!isOnline && !hasCachedQuant}
               onClick={() => {
                 onClose();
                 onOpenPractice(note, 'quant');
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title={
+                !isOnline && !hasCachedQuant
+                  ? 'Connect to internet to generate practice calculations'
+                  : undefined
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Calculator className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
               <span>Practice Calculations</span>
@@ -280,11 +321,17 @@ export function DocumentReaderModal({
 
             <button
               type="button"
+              disabled={!isOnline && !hasCachedQuiz}
               onClick={() => {
                 onClose();
                 onOpenPractice(note, 'quiz');
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title={
+                !isOnline && !hasCachedQuiz
+                  ? 'Connect to internet to generate a new quiz'
+                  : undefined
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Award className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               <span>5-Q Quiz</span>
@@ -292,11 +339,13 @@ export function DocumentReaderModal({
 
             <button
               type="button"
+              disabled={!isOnline}
               onClick={() => {
                 onClose();
                 onAskAI(note);
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title={!isOnline ? 'Connect to internet to use Ask AI' : undefined}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <MessageSquareText className="w-3.5 h-3.5" />
               <span>Chat with AI</span>

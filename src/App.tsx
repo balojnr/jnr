@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
   BookOpen,
   Calculator,
@@ -8,17 +8,23 @@ import {
   CheckCircle2,
   Cloud,
   CloudOff,
+  HardDrive,
   Loader2,
   LogOut,
   MessageSquareText,
   Moon,
   Sparkles,
   Sun,
+  Trash2,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
   auth,
+  completeGoogleRedirectSignIn,
   db,
+  diagnoseFirestoreSetupOnce,
+  firebaseConfigStatus,
   formatExactError,
   handleFirestoreError,
   isFirestoreUnavailableError,
@@ -28,6 +34,7 @@ import {
 } from './lib/firebase';
 import {
   deleteFileBlob,
+  enqueuePendingSubmission,
   getFileBlob,
   loadUserScopedLibrary,
   purgeLegacyGlobalStorage,
@@ -39,6 +46,7 @@ import {
   saveUserNotes,
   saveUserQuizResults,
   saveUserTodos,
+  updatePendingSubmissionError,
 } from './lib/localStore';
 import { blobToBase64String, processFileForUpload } from './lib/fileProcessor';
 import { decodeCourseShareToken } from './lib/shareCourse';
@@ -54,10 +62,11 @@ import {
   deleteCloudNote,
   deleteCloudTodo,
   ensureUserProfile,
-  markCloudNoteMastered,
+  flushPendingSubmissions,
   resolveNoteBlob,
   reviewCloudFlashcard,
   saveCloudChatSession,
+  syncQuizAttemptSubmission,
   toggleCloudTodo,
   updateCloudAssessment,
   updateCloudNote,
@@ -68,6 +77,7 @@ import {
   computeNextSm2Schedule,
   getTodayDateKey,
   inferMimeType,
+  isPptxNote,
   normalizeCourseCode,
   pickCourseColor,
   sanitizeId,
@@ -88,16 +98,47 @@ import {
   type TodoTimeSlot,
 } from './types/vault';
 import { AuthModal } from './components/AuthModal';
-import { CalculatorDrawer } from './components/CalculatorDrawer';
-import { CourseGradebookModal } from './components/CourseGradebookModal';
-import { DocumentReaderModal } from './components/DocumentReaderModal';
-import { FlashcardsModal } from './components/FlashcardsModal';
 import { LibraryView, type LibraryFilter } from './components/LibraryView';
-import { PracticeModal, type PracticeMode } from './components/PracticeModal';
-import { StudyChatView } from './components/StudyChatView';
-import { StudyPlannerView } from './components/StudyPlannerView';
+import type {
+  PracticeMode,
+  QuizCompletionMeta,
+  QuizSubmissionStatus,
+} from './components/PracticeModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { ToastContainer, type ToastItem } from './components/ToastContainer';
-import { UploadNoteModal } from './components/UploadNoteModal';
+import {
+  clearOfflineFileCache,
+  formatOfflineSizeMb,
+  getOfflineCacheStats,
+  listCachedQuantNoteIds,
+  listCachedQuizNoteIds,
+  subscribeOfflineCacheChanges,
+} from './lib/offlineFiles';
+
+const CalculatorDrawer = lazy(() =>
+  import('./components/CalculatorDrawer').then((m) => ({ default: m.CalculatorDrawer }))
+);
+const CourseGradebookModal = lazy(() =>
+  import('./components/CourseGradebookModal').then((m) => ({ default: m.CourseGradebookModal }))
+);
+const DocumentReaderModal = lazy(() =>
+  import('./components/DocumentReaderModal').then((m) => ({ default: m.DocumentReaderModal }))
+);
+const FlashcardsModal = lazy(() =>
+  import('./components/FlashcardsModal').then((m) => ({ default: m.FlashcardsModal }))
+);
+const PracticeModal = lazy(() =>
+  import('./components/PracticeModal').then((m) => ({ default: m.PracticeModal }))
+);
+const StudyChatView = lazy(() =>
+  import('./components/StudyChatView').then((m) => ({ default: m.StudyChatView }))
+);
+const StudyPlannerView = lazy(() =>
+  import('./components/StudyPlannerView').then((m) => ({ default: m.StudyPlannerView }))
+);
+const UploadNoteModal = lazy(() =>
+  import('./components/UploadNoteModal').then((m) => ({ default: m.UploadNoteModal }))
+);
 
 type ActiveTab = 'library' | 'chat' | 'planner';
 
@@ -169,12 +210,12 @@ export default function App() {
   }, []);
 
   const pushToast = useCallback(
-    (message: string, variant: ToastItem['variant'] = 'success') => {
+    (message: string, variant: ToastItem['variant'] = 'success', durationMs = 4000) => {
       const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       setToasts((prev) => [...prev.slice(-3), { id, variant, message }]);
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4000);
+      }, durationMs);
     },
     []
   );
@@ -192,12 +233,14 @@ export default function App() {
   const [cloudCourses, setCloudCourses] = useState<CourseFolder[]>([]);
   const [cloudNotes, setCloudNotes] = useState<LectureNote[]>([]);
   const [cloudChats, setCloudChats] = useState<ChatSession[]>([]);
+  const [cloudQuizAttempts, setCloudQuizAttempts] = useState<QuizResultRecord[]>([]);
   const [cloudTodos, setCloudTodos] = useState<StudyTodoItem[]>([]);
   const [cloudFlashcards, setCloudFlashcards] = useState<Flashcard[]>([]);
   const [cloudAssessments, setCloudAssessments] = useState<CourseAssessment[]>([]);
 
   // Modals, Slide-Over Calculator & Shared Course Import
   const [calculatorOpen, setCalculatorOpen] = useState(false);
+  const [calculatorMounted, setCalculatorMounted] = useState(false);
   const [chatDraftPrompt, setChatDraftPrompt] = useState<string | null>(null);
   const [guestPendingCounts, setGuestPendingCounts] = useState<{
     notes: number;
@@ -240,6 +283,16 @@ export default function App() {
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [offlineNoteIds, setOfflineNoteIds] = useState<Set<string>>(() => new Set());
+  const [offlineCacheStats, setOfflineCacheStats] = useState<{
+    fileCount: number;
+    totalBytes: number;
+  }>({ fileCount: 0, totalBytes: 0 });
+  const [cachedQuizNoteIds, setCachedQuizNoteIds] = useState<Set<string>>(() => new Set());
+  const [cachedQuantNoteIds, setCachedQuantNoteIds] = useState<Set<string>>(() => new Set());
+  const [storageMenuOpen, setStorageMenuOpen] = useState(false);
+  const [clearingOfflineCache, setClearingOfflineCache] = useState(false);
+  const storageMenuRef = useRef<HTMLDivElement | null>(null);
   const [pendingCloudOps, setPendingCloudOps] = useState(0);
   const [snapshotSyncState, setSnapshotSyncState] = useState<'synced' | 'syncing' | 'offline'>(
     'synced'
@@ -273,6 +326,7 @@ export default function App() {
 
   useEffect(() => {
     purgeLegacyGlobalStorage();
+    void completeGoogleRedirectSignIn();
   }, []);
 
   useEffect(() => {
@@ -292,6 +346,74 @@ export default function App() {
       window.removeEventListener('offline', onOffline);
     };
   }, []);
+
+  const refreshOfflineCacheState = useCallback(
+    async (targetUid: string) => {
+      try {
+        const stats = await getOfflineCacheStats(targetUid);
+        setOfflineNoteIds(new Set(stats.noteIds));
+        setOfflineCacheStats({
+          fileCount: stats.fileCount,
+          totalBytes: stats.totalBytes,
+        });
+      } catch {
+        // Ignore IndexedDB inspection errors
+      }
+      setCachedQuizNoteIds(new Set(listCachedQuizNoteIds(targetUid)));
+      setCachedQuantNoteIds(new Set(listCachedQuantNoteIds(targetUid)));
+    },
+    []
+  );
+
+  useEffect(() => {
+    void refreshOfflineCacheState(activeUserId);
+    const unsub = subscribeOfflineCacheChanges(() => {
+      void refreshOfflineCacheState(activeUserId);
+    });
+    return unsub;
+  }, [activeUserId, notes.length, refreshOfflineCacheState]);
+
+  useEffect(() => {
+    if (!storageMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        storageMenuRef.current &&
+        !storageMenuRef.current.contains(event.target as Node)
+      ) {
+        setStorageMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setStorageMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [storageMenuOpen]);
+
+  const handleClearOfflineCache = useCallback(async () => {
+    if (clearingOfflineCache) return;
+    setClearingOfflineCache(true);
+    try {
+      const removed = await clearOfflineFileCache(activeUserId);
+      await refreshOfflineCacheState(activeUserId);
+      pushToast(
+        removed > 0
+          ? `Cleared offline file cache (${removed} ${removed === 1 ? 'file' : 'files'} removed). Notes and flashcards remain intact.`
+          : 'Offline file cache is already empty.',
+        'info'
+      );
+    } catch {
+      pushToast('Could not clear offline file cache. Please try again.', 'error');
+    } finally {
+      setClearingOfflineCache(false);
+    }
+  }, [activeUserId, clearingOfflineCache, pushToast, refreshOfflineCacheState]);
 
   const updateCollectionMeta = useCallback(
     (key: string, hasPendingWrites: boolean, fromCache: boolean) => {
@@ -396,6 +518,7 @@ export default function App() {
     setCloudCourses([]);
     setCloudNotes([]);
     setCloudChats([]);
+    setCloudQuizAttempts([]);
     setCloudTodos([]);
     setCloudFlashcards([]);
     setCloudAssessments([]);
@@ -475,12 +598,13 @@ export default function App() {
             console.warn('Cloud profile sync warning:', err);
             if (isFirestoreUnavailableError(err)) {
               setSnapshotSyncState('offline');
+              void diagnoseFirestoreSetupOnce();
               return;
             }
             const detail = formatExactError(err);
             const isPermDenied = detail.toLowerCase().includes('permission denied') || detail.toLowerCase().includes('missing or insufficient permissions');
             const friendly = isPermDenied
-              ? 'Permission denied on Firebase project "klasvault" (database "default"). Publish the updated firestore.rules in Firebase Console → Firestore Database → Rules.'
+              ? `Permission denied on Firebase project "${firebaseConfigStatus.projectId || 'your project'}" (database "${firebaseConfigStatus.databaseId}"). Publish the updated firestore.rules in Firebase Console → Firestore Database → Rules.`
               : detail;
             pushToast(friendly, 'error');
             setAuthError(friendly);
@@ -497,39 +621,51 @@ export default function App() {
     const uid = user.uid;
     const coursesQuery = query(
       collection(db, 'users', uid, 'courses'),
-      where('ownerId', '==', uid)
+      where('ownerId', '==', uid),
+      limit(100)
     );
     const notesQuery = query(
       collection(db, 'users', uid, 'notes'),
-      where('ownerId', '==', uid)
+      where('ownerId', '==', uid),
+      limit(200)
     );
     const chatsQuery = query(
       collection(db, 'users', uid, 'chats'),
-      where('ownerId', '==', uid)
+      where('ownerId', '==', uid),
+      limit(60)
     );
     const todosQuery = query(
       collection(db, 'users', uid, 'todos'),
-      where('ownerId', '==', uid)
+      where('ownerId', '==', uid),
+      limit(200)
     );
     const flashcardsQuery = query(
       collection(db, 'users', uid, 'flashcards'),
-      where('ownerId', '==', uid)
+      where('ownerId', '==', uid),
+      limit(400)
     );
     const assessmentsQuery = query(
       collection(db, 'users', uid, 'assessments'),
-      where('ownerId', '==', uid)
+      where('ownerId', '==', uid),
+      limit(200)
+    );
+    const attemptsQuery = query(
+      collection(db, 'users', uid, 'attempts'),
+      where('ownerId', '==', uid),
+      limit(100)
     );
 
     const handleListenerError = (error: unknown, path: string) => {
       if (isFirestoreUnavailableError(error)) {
         setSnapshotSyncState('offline');
+        void diagnoseFirestoreSetupOnce();
         console.warn(`Firestore listener paused (${path}):`, error);
         return;
       }
       const msg = error instanceof Error ? error.message : String(error || '');
       if (msg.toLowerCase().includes('missing or insufficient permissions')) {
         setAuthError(
-          'Permission denied on Firebase project "klasvault" (database "default"). Open Firebase Console → Firestore Database (default) → Rules and publish the updated firestore.rules.'
+          `Permission denied on Firebase project "${firebaseConfigStatus.projectId || 'your project'}" (database "${firebaseConfigStatus.databaseId}"). Open Firebase Console → Firestore Database → Rules and publish the updated firestore.rules.`
         );
       }
       try {
@@ -776,6 +912,56 @@ export default function App() {
       (error) => handleListenerError(error, `users/${uid}/assessments`)
     );
 
+    const unsubAttempts = onSnapshot(
+      attemptsQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        updateCollectionMeta(
+          'attempts',
+          snapshot.metadata.hasPendingWrites,
+          snapshot.metadata.fromCache
+        );
+        const list: QuizResultRecord[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || uid),
+            noteId: String(data.noteId || ''),
+            courseCode: String(data.courseCode || 'GENERAL'),
+            score: Number(data.score || 0),
+            total: Number(data.total || 1),
+            completedAtMs: Number(data.completedAtMs || Date.now()),
+            passed: typeof data.passed === 'boolean' ? data.passed : undefined,
+            verified: typeof data.verified === 'boolean' ? data.verified : undefined,
+            receiptSignature:
+              typeof data.receiptSignature === 'string' ? data.receiptSignature : undefined,
+            answers: Array.isArray(data.answers)
+              ? data.answers.map((v: unknown) =>
+                  typeof v === 'number' && v >= 0 ? v : null
+                )
+              : undefined,
+            syncStatus: 'synced',
+          };
+        });
+        list.sort((a, b) => b.completedAtMs - a.completedAtMs);
+        setCloudQuizAttempts(list);
+      },
+      (error) => {
+        if (isFirestoreUnavailableError(error)) {
+          setSnapshotSyncState('offline');
+          return;
+        }
+        const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+        if (msg.includes('missing or insufficient permissions')) {
+          console.warn(
+            'Firestore attempts collection awaiting updated firestore.rules publish; local quiz outbox remains active.'
+          );
+          return;
+        }
+        handleListenerError(error, `users/${uid}/attempts`);
+      }
+    );
+
     return () => {
       unsubCourses();
       unsubNotes();
@@ -783,8 +969,31 @@ export default function App() {
       unsubTodos();
       unsubFlashcards();
       unsubAssessments();
+      unsubAttempts();
     };
   }, [authReady, user, updateCollectionMeta]);
+
+  // Automatically flush any queued offline quiz submissions once connected/online
+  useEffect(() => {
+    if (!authReady || !isOnline) return;
+    if (isCloudConnected && (!user || profileReadyUid !== user.uid)) return;
+
+    const ownerId = activeUserId;
+    const cloudReady = Boolean(isCloudConnected && user);
+    void flushPendingSubmissions(ownerId, cloudReady, (syncedRecord) => {
+      setLocalQuizResults((prev) => {
+        const filtered = prev.filter((r) => r.id !== syncedRecord.id);
+        return [syncedRecord, ...filtered];
+      });
+    }).then(({ syncedCount }) => {
+      if (syncedCount > 0) {
+        pushToast(
+          `Synced ${syncedCount} saved quiz ${syncedCount === 1 ? 'attempt' : 'attempts'} from offline queue.`,
+          'success'
+        );
+      }
+    });
+  }, [authReady, isOnline, isCloudConnected, user, profileReadyUid, activeUserId, pushToast, cloudQuizAttempts.length]);
 
   // Auto-sync any local chats saved under this signed-in account that aren't in Firestore yet
   useEffect(() => {
@@ -950,6 +1159,8 @@ export default function App() {
       title: string;
       topics: string[];
       contentText: string;
+      slideCount?: number;
+      warning?: string;
       signal?: AbortSignal;
       onMilestone?: (pct: number, status?: string) => void;
     }): Promise<LectureNote> => {
@@ -993,11 +1204,38 @@ export default function App() {
         fileSize: payload.file.size,
         contentText: payload.contentText,
         topics: sanitizeTopics(payload.topics),
+        ...(typeof payload.slideCount === 'number' && payload.slideCount > 0
+          ? { slideCount: payload.slideCount }
+          : {}),
         createdAtMs: now,
         updatedAtMs: now,
       };
 
       if (isCloudConnected && user) {
+        const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+        if (!onlineNow) {
+          // Firestore persistent cache applies writes immediately to onSnapshot and syncs when online.
+          if (newCourse) {
+            void createCloudCourse(
+              user.uid,
+              newCourse.id,
+              newCourse.code,
+              newCourse.name,
+              newCourse.color
+            ).catch(() => {});
+          }
+          void createCloudNote(newNote, user.uid).catch(() => {});
+          payload.onMilestone?.(100, 'Saved offline');
+          pushToast(
+            'Note & file saved offline on this device — cloud sync will resume when back online.',
+            'info'
+          );
+          if (payload.warning) {
+            pushToast(payload.warning, 'info', 8500);
+          }
+          return newNote;
+        }
+
         setPendingCloudOps((c) => c + 1);
         try {
           payload.onMilestone?.(80, 'Saving note to Firestore...');
@@ -1051,6 +1289,9 @@ export default function App() {
               : 'Note saved to your private Vault',
             'success'
           );
+          if (payload.warning) {
+            pushToast(payload.warning, 'info', 8500);
+          }
         } catch (cloudErr) {
           console.error('Cloud upload failed:', cloudErr);
           throw cloudErr;
@@ -1066,6 +1307,9 @@ export default function App() {
         setLocalNotes((prev) => [newNote, ...prev]);
         payload.onMilestone?.(100, 'Saved locally');
         pushToast('Note saved locally. Sign in with Google to sync across devices.', 'info');
+        if (payload.warning) {
+          pushToast(payload.warning, 'info', 8500);
+        }
       }
 
       return newNote;
@@ -1085,8 +1329,9 @@ export default function App() {
   ) => {
     const cleanCode = normalizeCourseCode(patch.courseCode);
     const now = Date.now();
+    const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
 
-    if (isCloudConnected && user && profileReadyUid !== user.uid) {
+    if (isCloudConnected && user && onlineNow && profileReadyUid !== user.uid) {
       await ensureUserProfile(user);
       setProfileReadyUid(user.uid);
     }
@@ -1108,7 +1353,11 @@ export default function App() {
         updatedAtMs: now,
       };
       if (isCloudConnected && user) {
-        await createCloudCourse(user.uid, courseId, cleanCode, cleanCode, color);
+        if (onlineNow) {
+          await createCloudCourse(user.uid, courseId, cleanCode, cleanCode, color);
+        } else {
+          void createCloudCourse(user.uid, courseId, cleanCode, cleanCode, color).catch(() => {});
+        }
       } else {
         setLocalCourses((prev) =>
           [...prev, newCourse].sort((a, b) => a.code.localeCompare(b.code))
@@ -1127,10 +1376,17 @@ export default function App() {
     };
 
     if (isCloudConnected && user) {
-      await updateCloudNote(user.uid, note.id, {
-        ...patch,
-        courseCode: cleanCode,
-      });
+      if (onlineNow) {
+        await updateCloudNote(user.uid, note.id, {
+          ...patch,
+          courseCode: cleanCode,
+        });
+      } else {
+        void updateCloudNote(user.uid, note.id, {
+          ...patch,
+          courseCode: cleanCode,
+        }).catch(() => {});
+      }
     } else {
       setLocalNotes((prev) => prev.map((n) => (n.id === note.id ? updatedNote : n)));
     }
@@ -1151,8 +1407,13 @@ export default function App() {
   };
 
   const handleDeleteNote = async (note: LectureNote) => {
+    const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
     if (isCloudConnected && user) {
-      await deleteCloudNote(user.uid, note);
+      if (onlineNow) {
+        await deleteCloudNote(user.uid, note);
+      } else {
+        void deleteCloudNote(user.uid, note).catch(() => {});
+      }
     } else {
       setLocalNotes((prev) => prev.filter((n) => n.id !== note.id));
     }
@@ -1161,67 +1422,130 @@ export default function App() {
   };
 
   const handleMasterNote = useCallback(
-    (note: LectureNote, score: number, total: number) => {
+    async (
+      note: LectureNote,
+      score: number,
+      total: number,
+      meta?: QuizCompletionMeta
+    ): Promise<QuizSubmissionStatus> => {
       const now = Date.now();
-      const passed = total > 0 && score / total >= 0.6;
-      const quizRecord: QuizResultRecord = {
-        id: generateId('quiz'),
+      const attemptId = sanitizeId(meta?.attemptId || generateId('quiz'));
+      const answers = meta?.answers || [];
+      const passedLocally = total > 0 && score / total >= 0.6;
+
+      // 1. Persist immediately to durable IndexedDB outbox BEFORE any network calls
+      const pendingItem = await enqueuePendingSubmission({
+        attemptId,
+        ownerId: activeUserId,
+        noteId: note.id,
+        courseCode: note.courseCode,
+        quizToken: meta?.quizToken,
+        answers,
+        localScore: score,
+        localTotal: total,
+        createdAtMs: now,
+      });
+
+      const optimisticRecord: QuizResultRecord = {
+        id: attemptId,
         ownerId: activeUserId,
         noteId: note.id,
         courseCode: note.courseCode,
         score,
         total,
         completedAtMs: now,
+        answers,
+        passed: passedLocally,
+        verified: false,
+        syncStatus: 'pending',
       };
-      setLocalQuizResults((prev) => [quizRecord, ...prev]);
 
-      setLocalNotes((prev) =>
-        prev.map((n) =>
-          n.id === note.id
+      setLocalQuizResults((prev) => [
+        optimisticRecord,
+        ...prev.filter((r) => r.id !== attemptId),
+      ]);
+
+      const applyNoteMasteryLocal = (finalScore: number, finalTotal: number, passed: boolean) => {
+        setLocalNotes((prev) =>
+          prev.map((n) =>
+            n.id === note.id
+              ? {
+                  ...n,
+                  mastered: n.mastered || passed,
+                  masteredAtMs: passed ? now : n.masteredAtMs,
+                  lastQuizScore: finalScore,
+                  lastQuizTotal: finalTotal,
+                  updatedAtMs: now,
+                }
+              : n
+          )
+        );
+        setReaderNote((prev) =>
+          prev && prev.id === note.id
             ? {
-                ...n,
-                mastered: n.mastered || passed,
-                masteredAtMs: passed ? now : n.masteredAtMs,
-                lastQuizScore: score,
-                lastQuizTotal: total,
-                updatedAtMs: now,
+                ...prev,
+                mastered: prev.mastered || passed,
+                masteredAtMs: passed ? now : prev.masteredAtMs,
+                lastQuizScore: finalScore,
+                lastQuizTotal: finalTotal,
               }
-            : n
-        )
-      );
-      setReaderNote((prev) =>
-        prev && prev.id === note.id
-          ? {
-              ...prev,
-              mastered: prev.mastered || passed,
-              masteredAtMs: passed ? now : prev.masteredAtMs,
-              lastQuizScore: score,
-              lastQuizTotal: total,
-            }
-          : prev
-      );
-      setPracticeState((prev) =>
-        prev && prev.note.id === note.id
-          ? {
-              ...prev,
-              note: {
-                ...prev.note,
-                mastered: prev.note.mastered || passed,
-                masteredAtMs: passed ? now : prev.note.masteredAtMs,
-                lastQuizScore: score,
-                lastQuizTotal: total,
-              },
-            }
-          : prev
-      );
-      if (passed && isCloudConnected && user) {
-        void markCloudNoteMastered(user.uid, note.id, score, total).catch((err) => {
-          console.warn('Mastery sync warning:', err);
-          setAuthError('Quiz saved on this device, but cloud mastery sync failed.');
-        });
+            : prev
+        );
+        setPracticeState((prev) =>
+          prev && prev.note.id === note.id
+            ? {
+                ...prev,
+                note: {
+                  ...prev.note,
+                  mastered: prev.note.mastered || passed,
+                  masteredAtMs: passed ? now : prev.note.masteredAtMs,
+                  lastQuizScore: finalScore,
+                  lastQuizTotal: finalTotal,
+                },
+              }
+            : prev
+        );
+      };
+
+      applyNoteMasteryLocal(score, total, passedLocally);
+
+      // 2. Sync to authoritative grading endpoint + Firestore (or drain immediately on reconnect)
+      const cloudReady = Boolean(isCloudConnected && user);
+      try {
+        if (cloudReady && user && profileReadyUid !== user.uid) {
+          await ensureUserProfile(user);
+          setProfileReadyUid(user.uid);
+        }
+        const synced = await syncQuizAttemptSubmission(activeUserId, cloudReady, pendingItem);
+        const finalPassed =
+          typeof synced.passed === 'boolean'
+            ? synced.passed
+            : synced.total > 0 && synced.score / synced.total >= 0.6;
+        applyNoteMasteryLocal(synced.score, synced.total, finalPassed);
+        setLocalQuizResults((prev) => [synced, ...prev.filter((r) => r.id !== attemptId)]);
+        return {
+          syncStatus: 'synced',
+          verified: Boolean(synced.verified),
+          score: synced.score,
+          total: synced.total,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error';
+        await updatePendingSubmissionError(activeUserId, attemptId, msg);
+        console.warn('Quiz submission queued offline:', err);
+        pushToast(
+          'Quiz answers saved safely on this device and will sync automatically when back online.',
+          'info'
+        );
+        return {
+          syncStatus: 'pending',
+          verified: false,
+          score,
+          total,
+        };
       }
     },
-    [activeUserId, isCloudConnected, user]
+    [activeUserId, isCloudConnected, profileReadyUid, pushToast, user]
   );
 
   const handlePersistChatTurn = useCallback(
@@ -1337,11 +1661,13 @@ export default function App() {
   const handleAttachLibraryNote = useCallback(
     async (note: LectureNote) => {
       const trimmedText = (note.contentText || '').trim();
-      const needsBinaryFallback =
-        trimmedText.length < 40 ||
-        trimmedText.startsWith('Original file "') ||
-        trimmedText.startsWith('Word document saved in your private Vault.');
       const resolvedMime = inferMimeType(note.fileName, note.mimeType);
+      const isPptx = isPptxNote({ fileName: note.fileName, mimeType: resolvedMime });
+      const needsBinaryFallback =
+        !isPptx &&
+        (trimmedText.length < 40 ||
+          trimmedText.startsWith('Original file "') ||
+          trimmedText.startsWith('Word document saved in your private Vault.'));
 
       // Attach optimistically right away so 1-click "Send to AI Chat" has zero UI lag
       setChatAttachments((prev) => {
@@ -1433,6 +1759,9 @@ export default function App() {
       try {
         const processed = await processFileForUpload(file, { signal: controller.signal });
         const attId = generateId('device');
+        if (processed.warning) {
+          pushToast(processed.warning, 'info', 8500);
+        }
 
         setChatAttachments((prev) => [
           ...prev,
@@ -1461,7 +1790,7 @@ export default function App() {
         window.clearTimeout(timeoutId);
       }
     }
-  }, []);
+  }, [pushToast]);
 
   const handleAddTodo = useCallback(
     async (payload: {
@@ -1496,12 +1825,17 @@ export default function App() {
         updatedAtMs: now,
       };
 
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isCloudConnected && user) {
-        if (profileReadyUid !== user.uid) {
-          await ensureUserProfile(user);
-          setProfileReadyUid(user.uid);
+        if (onlineNow) {
+          if (profileReadyUid !== user.uid) {
+            await ensureUserProfile(user);
+            setProfileReadyUid(user.uid);
+          }
+          await createCloudTodo(user.uid, newTodo);
+        } else {
+          void createCloudTodo(user.uid, newTodo).catch(() => {});
         }
-        await createCloudTodo(user.uid, newTodo);
       } else {
         setLocalTodos((prev) => [...prev, newTodo]);
       }
@@ -1525,15 +1859,38 @@ export default function App() {
     ) => {
       if (items.length === 0) return;
       const now = Date.now();
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
 
       if (isCloudConnected && user) {
-        if (profileReadyUid !== user.uid) {
-          await ensureUserProfile(user);
-          setProfileReadyUid(user.uid);
-        }
-        await Promise.all(
-          items.map((payload, idx) =>
-            createCloudTodo(user.uid, {
+        if (onlineNow) {
+          if (profileReadyUid !== user.uid) {
+            await ensureUserProfile(user);
+            setProfileReadyUid(user.uid);
+          }
+          await Promise.all(
+            items.map((payload, idx) =>
+              createCloudTodo(user.uid, {
+                id: generateId(`plan_${idx}`),
+                ownerId: user.uid,
+                visibility: 'private',
+                title: payload.title.trim() || 'Study task',
+                notes: payload.notes?.trim() || undefined,
+                courseCode: payload.courseCode ? normalizeCourseCode(payload.courseCode) : undefined,
+                noteId: payload.noteId || undefined,
+                noteTitle: payload.noteTitle || undefined,
+                scheduledDate: payload.scheduledDate || getTodayDateKey(),
+                timeSlot: payload.timeSlot || 'anytime',
+                durationMinutes: Math.max(5, Math.min(480, Math.round(payload.durationMinutes || 30))),
+                priority: payload.priority || 'medium',
+                completed: false,
+                createdAtMs: now + idx,
+                updatedAtMs: now + idx,
+              })
+            )
+          );
+        } else {
+          items.forEach((payload, idx) => {
+            void createCloudTodo(user.uid, {
               id: generateId(`plan_${idx}`),
               ownerId: user.uid,
               visibility: 'private',
@@ -1549,9 +1906,9 @@ export default function App() {
               completed: false,
               createdAtMs: now + idx,
               updatedAtMs: now + idx,
-            })
-          )
-        );
+            }).catch(() => {});
+          });
+        }
       } else {
         const created: StudyTodoItem[] = items.map((payload, idx) => ({
           id: generateId(`plan_${idx}`),
@@ -1580,8 +1937,13 @@ export default function App() {
     async (todo: StudyTodoItem) => {
       const nextCompleted = !todo.completed;
       const now = Date.now();
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isCloudConnected && user) {
-        await toggleCloudTodo(user.uid, todo.id, nextCompleted);
+        if (onlineNow) {
+          await toggleCloudTodo(user.uid, todo.id, nextCompleted);
+        } else {
+          void toggleCloudTodo(user.uid, todo.id, nextCompleted).catch(() => {});
+        }
       } else {
         setLocalTodos((prev) =>
           prev.map((t) =>
@@ -1602,8 +1964,13 @@ export default function App() {
 
   const handleDeleteTodo = useCallback(
     async (todo: StudyTodoItem) => {
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isCloudConnected && user) {
-        await deleteCloudTodo(user.uid, todo.id);
+        if (onlineNow) {
+          await deleteCloudTodo(user.uid, todo.id);
+        } else {
+          void deleteCloudTodo(user.uid, todo.id).catch(() => {});
+        }
       } else {
         setLocalTodos((prev) => prev.filter((t) => t.id !== todo.id));
       }
@@ -1620,6 +1987,7 @@ export default function App() {
       back: string;
     }) => {
       const now = Date.now();
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       const card: Flashcard = {
         id: generateId('card'),
         ownerId: activeUserId,
@@ -1636,11 +2004,15 @@ export default function App() {
         updatedAtMs: now,
       };
       if (isCloudConnected && user) {
-        if (profileReadyUid !== user.uid) {
-          await ensureUserProfile(user);
-          setProfileReadyUid(user.uid);
+        if (onlineNow) {
+          if (profileReadyUid !== user.uid) {
+            await ensureUserProfile(user);
+            setProfileReadyUid(user.uid);
+          }
+          await createCloudFlashcard(user.uid, card);
+        } else {
+          void createCloudFlashcard(user.uid, card).catch(() => {});
         }
-        await createCloudFlashcard(user.uid, card);
       } else {
         setLocalFlashcards((prev) => [card, ...prev]);
       }
@@ -1651,8 +2023,13 @@ export default function App() {
   const handleReviewFlashcard = useCallback(
     async (card: Flashcard, rating: FlashcardRating) => {
       const next = computeNextSm2Schedule(card, rating);
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isCloudConnected && user) {
-        await reviewCloudFlashcard(user.uid, card.id, next);
+        if (onlineNow) {
+          await reviewCloudFlashcard(user.uid, card.id, next);
+        } else {
+          void reviewCloudFlashcard(user.uid, card.id, next).catch(() => {});
+        }
       } else {
         setLocalFlashcards((prev) =>
           prev.map((c) =>
@@ -1672,8 +2049,13 @@ export default function App() {
 
   const handleDeleteFlashcard = useCallback(
     async (card: Flashcard) => {
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isCloudConnected && user) {
-        await deleteCloudFlashcard(user.uid, card.id);
+        if (onlineNow) {
+          await deleteCloudFlashcard(user.uid, card.id);
+        } else {
+          void deleteCloudFlashcard(user.uid, card.id).catch(() => {});
+        }
       } else {
         setLocalFlashcards((prev) => prev.filter((c) => c.id !== card.id));
       }
@@ -1692,6 +2074,7 @@ export default function App() {
       dueDate?: string;
     }) => {
       const now = Date.now();
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       const item: CourseAssessment = {
         id: generateId('assess'),
         ownerId: activeUserId,
@@ -1709,11 +2092,15 @@ export default function App() {
         updatedAtMs: now,
       };
       if (isCloudConnected && user) {
-        if (profileReadyUid !== user.uid) {
-          await ensureUserProfile(user);
-          setProfileReadyUid(user.uid);
+        if (onlineNow) {
+          if (profileReadyUid !== user.uid) {
+            await ensureUserProfile(user);
+            setProfileReadyUid(user.uid);
+          }
+          await createCloudAssessment(user.uid, item);
+        } else {
+          void createCloudAssessment(user.uid, item).catch(() => {});
         }
-        await createCloudAssessment(user.uid, item);
       } else {
         setLocalAssessments((prev) => [...prev, item]);
       }
@@ -1727,8 +2114,13 @@ export default function App() {
         ...assessment,
         updatedAtMs: Date.now(),
       };
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isCloudConnected && user) {
-        await updateCloudAssessment(user.uid, updated);
+        if (onlineNow) {
+          await updateCloudAssessment(user.uid, updated);
+        } else {
+          void updateCloudAssessment(user.uid, updated).catch(() => {});
+        }
       } else {
         setLocalAssessments((prev) =>
           prev.map((a) => (a.id === updated.id ? updated : a))
@@ -1740,8 +2132,13 @@ export default function App() {
 
   const handleDeleteAssessment = useCallback(
     async (assessment: CourseAssessment) => {
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isCloudConnected && user) {
-        await deleteCloudAssessment(user.uid, assessment.id);
+        if (onlineNow) {
+          await deleteCloudAssessment(user.uid, assessment.id);
+        } else {
+          void deleteCloudAssessment(user.uid, assessment.id).catch(() => {});
+        }
       } else {
         setLocalAssessments((prev) => prev.filter((a) => a.id !== assessment.id));
       }
@@ -2067,9 +2464,16 @@ export default function App() {
 
           {/* Zone 3: Compact Tools & Account */}
           <div className="flex items-center gap-2 shrink-0">
+            <div className="hidden sm:block">
+              <PWAInstallButton compact />
+            </div>
+
             <button
               type="button"
-              onClick={() => setCalculatorOpen((open) => !open)}
+              onClick={() => {
+                setCalculatorMounted(true);
+                setCalculatorOpen((open) => !open);
+              }}
               aria-label="Open scientific calculator and math solver"
               title="Calculator & Math Solver"
               className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
@@ -2081,6 +2485,99 @@ export default function App() {
               <Calculator className="w-4 h-4 shrink-0" />
               <span>Calculator</span>
             </button>
+
+            {/* Offline Storage & App Settings Popover */}
+            <div ref={storageMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setStorageMenuOpen((open) => !open);
+                  void refreshOfflineCacheState(activeUserId);
+                }}
+                aria-label="Offline storage and app settings"
+                aria-expanded={storageMenuOpen}
+                title={`Offline Storage (${formatOfflineSizeMb(offlineCacheStats.totalBytes)})`}
+                className={`inline-flex items-center gap-1.5 p-2 sm:px-2.5 sm:py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer shrink-0 ${
+                  storageMenuOpen
+                    ? 'border-blue-500/40 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <HardDrive className="w-4 h-4 shrink-0" />
+                {offlineCacheStats.fileCount > 0 && (
+                  <span className="hidden lg:inline font-mono tabular-nums text-[11px]">
+                    {formatOfflineSizeMb(offlineCacheStats.totalBytes)}
+                  </span>
+                )}
+              </button>
+
+              {storageMenuOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Offline storage settings"
+                  className="absolute right-0 top-full mt-2 w-72 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 shadow-2xl z-50"
+                >
+                  <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-slate-800">
+                    <div className="flex items-center gap-2">
+                      <HardDrive className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        Offline Study Storage
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setStorageMenuOpen(false)}
+                      aria-label="Close storage menu"
+                      className="p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="py-3 space-y-2 text-xs">
+                    <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
+                      <span>Saved files on device</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                        {offlineCacheStats.fileCount}{' '}
+                        {offlineCacheStats.fileCount === 1 ? 'file' : 'files'} ·{' '}
+                        {formatOfflineSizeMb(offlineCacheStats.totalBytes)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
+                      <span>Cached quizzes &amp; labs</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                        {cachedQuizNoteIds.size + cachedQuantNoteIds.size}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed pt-1">
+                      Saved PDF, DOCX, PPTX files stay readable even when mobile data is off.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <button
+                      type="button"
+                      disabled={clearingOfflineCache || offlineCacheStats.fileCount === 0}
+                      onClick={() => void handleClearOfflineCache()}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                    >
+                      {clearingOfflineCache ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {offlineCacheStats.fileCount === 0
+                          ? 'Offline File Cache Empty'
+                          : 'Clear Offline File Cache'}
+                      </span>
+                    </button>
+
+                    <PWAInstallButton fullWidth />
+                  </div>
+                </div>
+              )}
+            </div>
 
             <button
               type="button"
@@ -2196,6 +2693,22 @@ export default function App() {
         </div>
       </header>
 
+      {/* Offline Status Banner */}
+      {!isOnline && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="bg-amber-500/10 border-b border-amber-500/25 px-4 sm:px-6 py-2"
+        >
+          <div className="max-w-7xl mx-auto flex items-center justify-center gap-2 text-xs font-medium text-amber-900 dark:text-amber-200 text-center">
+            <WifiOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              Offline Mode — Your saved notes, files, and flashcards are available. Connect to internet to use Ask AI or generate new quizzes.
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Auth & Cloud Setup Notice Banner */}
       {(authError || (isCloudConnected && firestoreSetupNotice && !dismissedSetupNotice)) && (
         <div
@@ -2289,12 +2802,16 @@ export default function App() {
       )}
 
       {/* Main Content */}
-      <main className="flex-1 pb-16 md:pb-0">
+      <main className="flex-1">
         {activeTab === 'library' ? (
           <LibraryView
             storageUserId={activeUserId}
             isCloudConnected={isCloudConnected}
+            isOnline={isOnline}
             isDemoSession={isDemoSession}
+            offlineNoteIds={offlineNoteIds}
+            cachedQuizNoteIds={cachedQuizNoteIds}
+            cachedQuantNoteIds={cachedQuantNoteIds}
             onConnectCloud={handleOpenAuthModal}
             onStartDemoSession={handleStartDemoSession}
             courses={courses}
@@ -2318,51 +2835,71 @@ export default function App() {
               setGradebookModalState({ open: true, courseCode })
             }
           />
-        ) : activeTab === 'chat' ? (
-          <StudyChatView
-            courses={courses}
-            libraryNotes={notes}
-            attachedNotes={chatAttachments}
-            onAttachLibraryNote={(note) => void handleAttachLibraryNote(note)}
-            onAttachCourseFolder={(code) => void handleAttachCourseFolder(code)}
-            onAttachDeviceFiles={(files) => void handleAttachDeviceFiles(files)}
-            onRemoveAttachment={(id) =>
-              setChatAttachments((prev) => prev.filter((a) => a.id !== id))
-            }
-            onClearAttachments={() => {
-              setChatAttachments([]);
-              setExamCramMode(false);
-            }}
-            examCramMode={examCramMode}
-            onToggleExamCramMode={setExamCramMode}
-            messages={chatMessages}
-            onMessagesChange={setChatMessages}
-            onPersistChatTurn={handlePersistChatTurn}
-            chatSessions={chatSessions}
-            activeChatId={activeChatId}
-            onSelectChatSession={handleSelectChatSession}
-            onDeleteChatSession={handleDeleteChatSession}
-            onNewChatSession={handleNewChatSession}
-            draftPrompt={chatDraftPrompt}
-            onConsumeDraftPrompt={() => setChatDraftPrompt(null)}
-            isCloudConnected={isCloudConnected}
-            onStreamingChange={setIsChatStreaming}
-            onSaveResponseAsNote={handleSaveAiResponseAsNote}
-            onCreateFlashcardFromResponse={handleCreateFlashcardFromResponse}
-          />
         ) : (
-          <StudyPlannerView
-            courses={courses}
-            notes={notes}
-            todos={todos}
-            onAddTodo={handleAddTodo}
-            onAddMultipleTodos={handleAddMultipleTodos}
-            onToggleTodo={handleToggleTodo}
-            onDeleteTodo={handleDeleteTodo}
-            onOpenNote={(note) => setReaderNote(note)}
-          />
+          <Suspense
+            fallback={
+              <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-16 flex items-center justify-center">
+                <Loader2 className="w-5 h-5 animate-spin text-blue-600 dark:text-blue-400" />
+              </div>
+            }
+          >
+            {activeTab === 'chat' ? (
+              <StudyChatView
+                courses={courses}
+                libraryNotes={notes}
+                attachedNotes={chatAttachments}
+                onAttachLibraryNote={(note) => void handleAttachLibraryNote(note)}
+                onAttachCourseFolder={(code) => void handleAttachCourseFolder(code)}
+                onAttachDeviceFiles={(files) => void handleAttachDeviceFiles(files)}
+                onRemoveAttachment={(id) =>
+                  setChatAttachments((prev) => prev.filter((a) => a.id !== id))
+                }
+                onClearAttachments={() => {
+                  setChatAttachments([]);
+                  setExamCramMode(false);
+                }}
+                examCramMode={examCramMode}
+                onToggleExamCramMode={setExamCramMode}
+                messages={chatMessages}
+                onMessagesChange={setChatMessages}
+                onPersistChatTurn={handlePersistChatTurn}
+                chatSessions={chatSessions}
+                activeChatId={activeChatId}
+                onSelectChatSession={handleSelectChatSession}
+                onDeleteChatSession={handleDeleteChatSession}
+                onNewChatSession={handleNewChatSession}
+                draftPrompt={chatDraftPrompt}
+                onConsumeDraftPrompt={() => setChatDraftPrompt(null)}
+                isCloudConnected={isCloudConnected}
+                isOnline={isOnline}
+                onStreamingChange={setIsChatStreaming}
+                onSaveResponseAsNote={handleSaveAiResponseAsNote}
+                onCreateFlashcardFromResponse={handleCreateFlashcardFromResponse}
+              />
+            ) : (
+              <StudyPlannerView
+                courses={courses}
+                notes={notes}
+                todos={todos}
+                isOnline={isOnline}
+                onAddTodo={handleAddTodo}
+                onAddMultipleTodos={handleAddMultipleTodos}
+                onToggleTodo={handleToggleTodo}
+                onDeleteTodo={handleDeleteTodo}
+                onOpenNote={(note) => setReaderNote(note)}
+              />
+            )}
+          </Suspense>
         )}
       </main>
+
+      <footer className="border-t border-slate-200/70 dark:border-slate-800/70 px-4 sm:px-6 pt-4 pb-20 md:pb-5">
+        <div className="max-w-7xl mx-auto text-center">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Built &amp; Founded by Bisola Balogun · McPherson University
+          </p>
+        </div>
+      </footer>
 
       {/* Mobile Bottom Workspace Bar */}
       <nav
@@ -2411,22 +2948,97 @@ export default function App() {
         </button>
       </nav>
 
-      <CalculatorDrawer
-        open={calculatorOpen}
-        onClose={() => setCalculatorOpen(false)}
-        onAskTutor={handleAskTutorFromCalculator}
-      />
+      <Suspense fallback={null}>
+        {(calculatorOpen || calculatorMounted) && (
+          <CalculatorDrawer
+            open={calculatorOpen}
+            onClose={() => setCalculatorOpen(false)}
+            onAskTutor={handleAskTutorFromCalculator}
+          />
+        )}
 
-      <UploadNoteModal
-        open={uploadModalState.open}
-        courses={courses}
-        defaultCourseCode={uploadModalState.defaultCourseCode}
-        isCloudConnected={isCloudConnected}
-        onConnectCloud={handleOpenAuthModal}
-        onClose={() => setUploadModalState({ open: false })}
-        onPublish={handlePublishNote}
-        onSendNotesToChat={handleSendUploadedNotesToChat}
-      />
+        {uploadModalState.open && (
+          <UploadNoteModal
+            open={uploadModalState.open}
+            courses={courses}
+            defaultCourseCode={uploadModalState.defaultCourseCode}
+            isCloudConnected={isCloudConnected}
+            onConnectCloud={handleOpenAuthModal}
+            onClose={() => setUploadModalState({ open: false })}
+            onPublish={handlePublishNote}
+            onSendNotesToChat={handleSendUploadedNotesToChat}
+          />
+        )}
+
+        {readerNote && (
+          <DocumentReaderModal
+            storageUserId={activeUserId}
+            isCloudConnected={isCloudConnected}
+            isOnline={isOnline}
+            isOfflineReady={offlineNoteIds.has(readerNote.id)}
+            hasCachedQuiz={cachedQuizNoteIds.has(readerNote.id)}
+            hasCachedQuant={cachedQuantNoteIds.has(readerNote.id)}
+            note={readerNote}
+            courseColor={
+              readerNote ? courseColorMap.get(readerNote.courseCode.toUpperCase()) : undefined
+            }
+            onClose={() => setReaderNote(null)}
+            onAskAI={(note) => void handleAskAIWithNote(note)}
+            onOpenPractice={(note, mode) => setPracticeState({ note, mode })}
+            onUpdateNote={handleUpdateNote}
+            onOpenFlashcardsForNote={(note) =>
+              setFlashcardsModalState({ open: true, courseCode: note.courseCode, note })
+            }
+          />
+        )}
+
+        {practiceState?.note && (
+          <PracticeModal
+            storageUserId={activeUserId}
+            isCloudConnected={isCloudConnected}
+            isOnline={isOnline}
+            note={practiceState?.note || null}
+            initialMode={practiceState?.mode || 'quiz'}
+            courseColor={
+              practiceState?.note
+                ? courseColorMap.get(practiceState.note.courseCode.toUpperCase())
+                : undefined
+            }
+            onClose={() => setPracticeState(null)}
+            onMasterNote={handleMasterNote}
+            onAskAI={(note) => void handleAskAIWithNote(note)}
+          />
+        )}
+
+        {flashcardsModalState.open && (
+          <FlashcardsModal
+            open={flashcardsModalState.open}
+            courses={courses}
+            notes={notes}
+            flashcards={flashcards}
+            initialCourseCode={flashcardsModalState.courseCode}
+            initialNote={flashcardsModalState.note}
+            onClose={() => setFlashcardsModalState({ open: false })}
+            onCreateFlashcard={handleCreateFlashcard}
+            onReviewFlashcard={handleReviewFlashcard}
+            onDeleteFlashcard={handleDeleteFlashcard}
+          />
+        )}
+
+        {gradebookModalState.open && (
+          <CourseGradebookModal
+            open={gradebookModalState.open}
+            courses={courses}
+            assessments={assessments}
+            initialCourseCode={gradebookModalState.courseCode}
+            onClose={() => setGradebookModalState({ open: false })}
+            onAddAssessment={handleAddAssessment}
+            onUpdateAssessment={handleUpdateAssessment}
+            onDeleteAssessment={handleDeleteAssessment}
+            onAddToPlanner={handleAddTodo}
+          />
+        )}
+      </Suspense>
 
       <AuthModal
         open={authModalOpen}
@@ -2434,62 +3046,6 @@ export default function App() {
         onAuthSuccess={(message) => pushToast(message, 'success')}
         onStartDemoSession={handleStartDemoSession}
         demoActive={isDemoSession}
-      />
-
-      <DocumentReaderModal
-        storageUserId={activeUserId}
-        isCloudConnected={isCloudConnected}
-        note={readerNote}
-        courseColor={
-          readerNote ? courseColorMap.get(readerNote.courseCode.toUpperCase()) : undefined
-        }
-        onClose={() => setReaderNote(null)}
-        onAskAI={(note) => void handleAskAIWithNote(note)}
-        onOpenPractice={(note, mode) => setPracticeState({ note, mode })}
-        onUpdateNote={handleUpdateNote}
-        onOpenFlashcardsForNote={(note) =>
-          setFlashcardsModalState({ open: true, courseCode: note.courseCode, note })
-        }
-      />
-
-      <PracticeModal
-        storageUserId={activeUserId}
-        isCloudConnected={isCloudConnected}
-        note={practiceState?.note || null}
-        initialMode={practiceState?.mode || 'quiz'}
-        courseColor={
-          practiceState?.note
-            ? courseColorMap.get(practiceState.note.courseCode.toUpperCase())
-            : undefined
-        }
-        onClose={() => setPracticeState(null)}
-        onMasterNote={handleMasterNote}
-        onAskAI={(note) => void handleAskAIWithNote(note)}
-      />
-
-      <FlashcardsModal
-        open={flashcardsModalState.open}
-        courses={courses}
-        notes={notes}
-        flashcards={flashcards}
-        initialCourseCode={flashcardsModalState.courseCode}
-        initialNote={flashcardsModalState.note}
-        onClose={() => setFlashcardsModalState({ open: false })}
-        onCreateFlashcard={handleCreateFlashcard}
-        onReviewFlashcard={handleReviewFlashcard}
-        onDeleteFlashcard={handleDeleteFlashcard}
-      />
-
-      <CourseGradebookModal
-        open={gradebookModalState.open}
-        courses={courses}
-        assessments={assessments}
-        initialCourseCode={gradebookModalState.courseCode}
-        onClose={() => setGradebookModalState({ open: false })}
-        onAddAssessment={handleAddAssessment}
-        onUpdateAssessment={handleUpdateAssessment}
-        onDeleteAssessment={handleDeleteAssessment}
-        onAddToPlanner={handleAddTodo}
       />
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

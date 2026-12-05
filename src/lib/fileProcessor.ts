@@ -1,17 +1,35 @@
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
-import JSZip from 'jszip';
 import { inferMimeType, VAULT_LIMITS } from '../types/vault';
+import {
+  extractPptxSlidesFromBuffer,
+  IMAGE_HEAVY_PPTX_WARNING,
+  LEGACY_PPT_ERROR,
+  PPTX_MIME_TYPE,
+} from './pptxParser';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+let pdfWorkerConfigured = false;
+async function loadPdfJs() {
+  const [pdfjsLib, workerMod] = await Promise.all([
+    import('pdfjs-dist/legacy/build/pdf.mjs'),
+    import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'),
+  ]);
+  if (!pdfWorkerConfigured) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
+    pdfWorkerConfigured = true;
+  }
+  return pdfjsLib;
+}
+
+export { IMAGE_HEAVY_PPTX_WARNING, LEGACY_PPT_ERROR };
 
 export interface ProcessedUploadFile {
   file: File;
   mimeType: string;
   contentText?: string;
   base64Data?: string;
-  kind: 'text' | 'pdf' | 'docx' | 'image';
+  kind: 'text' | 'pdf' | 'docx' | 'pptx' | 'image';
   compressedBytes?: number;
+  slideCount?: number;
+  warning?: string;
 }
 
 const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log']);
@@ -46,6 +64,20 @@ export function isPdfFile(file: File): boolean {
 export function isDocxFile(file: File): boolean {
   if (file.type.includes('wordprocessingml')) return true;
   return file.name.toLowerCase().endsWith('.docx');
+}
+
+export function isLegacyPptFile(file: Pick<File, 'name' | 'type'>): boolean {
+  const lowerName = file.name.toLowerCase();
+  const lowerType = (file.type || '').toLowerCase();
+  if (lowerName.endsWith('.pptx') || lowerType.includes('presentationml.presentation')) {
+    return false;
+  }
+  return lowerName.endsWith('.ppt') || lowerType === 'application/vnd.ms-powerpoint';
+}
+
+export function isPptxFile(file: Pick<File, 'name' | 'type'>): boolean {
+  if (file.type.toLowerCase().includes('presentationml.presentation')) return true;
+  return file.name.toLowerCase().endsWith('.pptx');
 }
 
 function readWithFileReader<T extends string | ArrayBuffer>(
@@ -206,6 +238,8 @@ async function extractPdfTextFromBuffer(
   signal?: AbortSignal
 ): Promise<string> {
   checkAborted(signal);
+  const pdfjsLib = await loadPdfJs();
+  checkAborted(signal);
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(buffer),
     useSystemFonts: true,
@@ -255,6 +289,8 @@ async function extractDocxTextFromBuffer(
   signal?: AbortSignal
 ): Promise<string> {
   checkAborted(signal);
+  const { default: JSZip } = await import('jszip');
+  checkAborted(signal);
   const zip = await JSZip.loadAsync(buffer);
   const docEntry = zip.file('word/document.xml');
   if (!docEntry) return '';
@@ -301,6 +337,54 @@ export async function processFileForUpload(
   }
 
   const resolvedMime = inferMimeType(file.name, file.type);
+
+  if (isLegacyPptFile(file)) {
+    throw new Error(LEGACY_PPT_ERROR);
+  }
+
+  if (isPptxFile(file)) {
+    options?.onMilestone?.(10, `Reading ${file.name}...`);
+    const buffer = await readWithFileReader<ArrayBuffer>(file, 'arrayBuffer', signal);
+    options?.onMilestone?.(20, `Inspecting PowerPoint slides...`);
+    try {
+      const parsedPptx = await extractPptxSlidesFromBuffer(buffer, {
+        fileName: file.name,
+        signal,
+        onProgress: (slideCount) => {
+          if (slideCount > 0) {
+            options?.onMilestone?.(
+              30,
+              `Extracting ${slideCount} ${slideCount === 1 ? 'slide' : 'slides'}...`
+            );
+          }
+        },
+      });
+      options?.onMilestone?.(
+        40,
+        parsedPptx.slideCount > 0
+          ? `Prepared ${parsedPptx.slideCount} ${parsedPptx.slideCount === 1 ? 'slide' : 'slides'} from ${file.name}...`
+          : `Prepared ${file.name}...`
+      );
+      return {
+        file,
+        mimeType: resolvedMime === 'application/octet-stream' ? PPTX_MIME_TYPE : resolvedMime,
+        contentText: parsedPptx.contentText,
+        kind: 'pptx',
+        slideCount: parsedPptx.slideCount > 0 ? parsedPptx.slideCount : undefined,
+        warning: parsedPptx.warning,
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      options?.onMilestone?.(40, `Prepared ${file.name}...`);
+      return {
+        file,
+        mimeType: resolvedMime === 'application/octet-stream' ? PPTX_MIME_TYPE : resolvedMime,
+        contentText: `PowerPoint presentation "${file.name}" saved in your Private Vault. ${IMAGE_HEAVY_PPTX_WARNING}`,
+        kind: 'pptx',
+        warning: IMAGE_HEAVY_PPTX_WARNING,
+      };
+    }
+  }
 
   if (isPlainTextFile(file)) {
     options?.onMilestone?.(10, `Reading ${file.name}...`);
@@ -396,6 +480,6 @@ export async function processFileForUpload(
   }
 
   throw new Error(
-    `Unsupported file "${file.name}". Please upload PDF, DOCX, TXT, MD, CSV, PNG, JPG, or WEBP.`
+    `Unsupported file "${file.name}". Please upload PDF, DOCX, PPTX, TXT, MD, CSV, PNG, JPG, or WEBP.`
   );
 }

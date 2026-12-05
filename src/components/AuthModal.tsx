@@ -56,7 +56,11 @@ export function AuthModal({
     setInfo(null);
     setSubmitting('google');
     try {
-      await signInWithGoogle();
+      const signedInUser = await signInWithGoogle();
+      if (!signedInUser) {
+        setInfo('Redirecting to Google sign-in...');
+        return;
+      }
       onAuthSuccess('Signed in successfully');
       onClose();
     } catch (err) {

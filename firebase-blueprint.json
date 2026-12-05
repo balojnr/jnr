@@ -560,6 +560,79 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "QuizAttempt": {
+      "title": "QuizAttempt",
+      "description": "Immutable quiz attempt record persisted per user for authoritative exam tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the owning student.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "noteId": {
+          "type": "string",
+          "description": "Lecture note ID practiced.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "courseCode": {
+          "type": "string",
+          "description": "Course code associated with this attempt.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "score": {
+          "type": "integer",
+          "description": "Correct answer count."
+        },
+        "total": {
+          "type": "integer",
+          "description": "Total number of questions in the quiz."
+        },
+        "passed": {
+          "type": "boolean",
+          "description": "Whether the student achieved mastery threshold (>= 60%)."
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Whether the score was verified server-side against a signed answer key."
+        },
+        "answers": {
+          "type": "array",
+          "description": "Ordered selected choice indices (-1 if skipped)."
+        },
+        "receiptSignature": {
+          "type": "string",
+          "description": "Optional HMAC receipt signature from /api/submissions.",
+          "maxLength": 200
+        },
+        "completedAtMs": {
+          "type": "integer",
+          "description": "Client completion epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of record creation."
+        }
+      },
+      "required": [
+        "ownerId",
+        "noteId",
+        "courseCode",
+        "score",
+        "total",
+        "passed",
+        "verified",
+        "answers",
+        "completedAtMs",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -594,6 +667,10 @@
     "/users/{userId}/assessments/{assessmentId}": {
       "schema": { "$ref": "#/entities/CourseAssessment" },
       "description": "Per-user private weighted gradebook assessments per course."
+    },
+    "/users/{userId}/attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/QuizAttempt" },
+      "description": "Per-user immutable quiz submission history and verified receipts."
     }
   }
 }

@@ -57,6 +57,7 @@ interface StudyPlannerViewProps {
       priority: TodoPriority;
     }>
   ) => Promise<void> | void;
+  isOnline?: boolean;
   onToggleTodo: (todo: StudyTodoItem) => Promise<void> | void;
   onDeleteTodo: (todo: StudyTodoItem) => Promise<void> | void;
   onOpenNote: (note: LectureNote) => void;
@@ -92,6 +93,7 @@ export function StudyPlannerView({
   courses,
   notes,
   todos,
+  isOnline = true,
   onAddTodo,
   onAddMultipleTodos,
   onToggleTodo,
@@ -724,9 +726,10 @@ export function StudyPlannerView({
 
             <button
               type="button"
-              disabled={buildingPlan}
+              disabled={buildingPlan || !isOnline}
               onClick={() => void handleBuildAiPlan()}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold border border-blue-600/30 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50 cursor-pointer"
+              title={!isOnline ? 'Connect to internet to build an AI study plan' : undefined}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold border border-blue-600/30 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
             >
               {buildingPlan ? (
                 <>
@@ -736,7 +739,7 @@ export function StudyPlannerView({
               ) : (
                 <>
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>Build My Study Plan</span>
+                  <span>{isOnline ? 'Build My Study Plan' : 'AI Plan Unavailable Offline'}</span>
                 </>
               )}
             </button>
