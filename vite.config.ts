@@ -5,12 +5,40 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export default defineConfig(() => {
+  const googleVerificationToken = (
+    process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION ||
+    process.env.VITE_GOOGLE_SITE_VERIFICATION ||
+    ''
+  ).trim();
+
   return {
     envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'google-site-verification-meta',
+        transformIndexHtml(html: string): string {
+          if (!googleVerificationToken) {
+            return html;
+          }
+          const metaTag = `<meta name="google-site-verification" content="${escapeHtmlAttr(googleVerificationToken)}" />`;
+          const existingMetaRe = /<meta\s+name=["']google-site-verification["'][^>]*>/i;
+          if (existingMetaRe.test(html)) {
+            return html.replace(existingMetaRe, metaTag);
+          }
+          return html.replace('</head>', `    ${metaTag}\n  </head>`);
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.json',
@@ -58,7 +86,7 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/robots\.txt$/, /^\/sitemap\.xml$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -81,8 +109,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

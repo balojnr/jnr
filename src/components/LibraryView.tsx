@@ -769,73 +769,133 @@ export function LibraryView({
             )
           )}
 
-          {/* Notes Grid or Clean Empty State */}
+          {/* Notes Grid or Clean Crawl-Ready Landing / Empty State */}
           {filteredNotes.length === 0 ? (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center">
-              <div className="mx-auto w-11 h-11 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center mb-4">
-                <BookOpen className="w-5 h-5 text-slate-500 dark:text-slate-400" />
+            notes.length === 0 && !searchQuery && filter === 'all' ? (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 sm:p-10 space-y-8">
+                <div className="text-center max-w-2xl mx-auto space-y-3">
+                  <div className="mx-auto w-11 h-11 rounded-lg bg-blue-600/10 border border-blue-500/20 flex items-center justify-center">
+                    <BookOpen className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                  </div>
+                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+                    KlasVault
+                  </h1>
+                  <p className="text-sm font-medium text-blue-600 dark:text-blue-400">
+                    AI Study Vault, Course Notes, Quizzes &amp; Flashcards
+                  </p>
+                  <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault—built for fast exam revision both online and offline.
+                  </p>
+
+                  <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                    {!isCloudConnected && (
+                      <button
+                        type="button"
+                        onClick={onConnectCloud}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                      >
+                        <Cloud className="w-4 h-4" />
+                        <span>Sign In / Create Account</span>
+                      </button>
+                    )}
+                    {!isCloudConnected && !isDemoSession && onStartDemoSession && (
+                      <button
+                        type="button"
+                        onClick={onStartDemoSession}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                        <span>Demo / Guest Mode</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenUpload(activeCourseDefault)}
+                      className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg cursor-pointer ${
+                        isCloudConnected || isDemoSession
+                          ? 'bg-blue-600 text-white hover:bg-blue-700'
+                          : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Upload Lecture Note</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-6 border-t border-slate-200 dark:border-slate-800 text-left">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-1">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Private University Course Vault
+                    </h2>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      Save PDFs, Word documents (.docx), PowerPoint lecture decks (.pptx), and whiteboard photos sorted neatly by course code.
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-1">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      5-Question Practice Quizzes &amp; Quant Lab
+                    </h2>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      Turn lecture notes into exam-style 5-Q quizzes and step-by-step Practice Calculations with instant feedback.
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-1">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Spaced-Repetition Flashcards &amp; AI Study Chat
+                    </h2>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      Review due flashcards, ask AI questions grounded in your attached handouts, and run Exam Cram across full course folders.
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-1">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Offline-Ready Notes &amp; Study Planner
+                    </h2>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      Cache saved lecture files, flashcards, and quizzes on your phone for studying without mobile data, plus track deadlines and GPA.
+                    </p>
+                  </div>
+                </div>
               </div>
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 mb-1">
-                {notes.length === 0
-                  ? 'Your private KlasVault is ready'
-                  : 'No matching lecture notes found'}
-              </h3>
-              <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mb-5">
-                {notes.length === 0
-                  ? isCloudConnected
-                    ? 'Every account starts with a clean, private space. Upload your first PDF, PowerPoint (.pptx), Word doc, text file, or whiteboard photo to get started.'
-                    : isDemoSession
-                    ? 'You are in an isolated local Demo Session. Upload PDFs, PowerPoint slides (.pptx), Word docs, text files, or photos and test AI Study Chat immediately.'
-                    : 'Sign in with Google or Email once so your notes, photos, and study chats sync across devices—or try Demo Mode right away.'
-                  : 'Try clearing your search query or upload a new lecture note to this course folder.'}
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-3">
-                {(searchQuery || filter !== 'all') && (
+            ) : (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center">
+                <div className="mx-auto w-11 h-11 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center mb-4">
+                  <BookOpen className="w-5 h-5 text-slate-500 dark:text-slate-400" />
+                </div>
+                <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100 mb-1">
+                  No matching lecture notes found
+                </h1>
+                <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mb-5">
+                  Try clearing your search query or upload a new lecture note to this course folder.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  {(searchQuery || filter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        onFilterChange('all');
+                      }}
+                      className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Show All Notes
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      onFilterChange('all');
-                    }}
-                    className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    Show All Notes
-                  </button>
-                )}
-                {!isCloudConnected && (
-                  <button
-                    type="button"
-                    onClick={onConnectCloud}
+                    onClick={() => onOpenUpload(activeCourseDefault)}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
                   >
-                    <Cloud className="w-4 h-4" />
-                    <span>Sign In / Create Account</span>
+                    <Plus className="w-4 h-4" />
+                    <span>Upload Lecture Note</span>
                   </button>
-                )}
-                {!isCloudConnected && !isDemoSession && onStartDemoSession && (
-                  <button
-                    type="button"
-                    onClick={onStartDemoSession}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                    <span>Demo / Guest Mode</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => onOpenUpload(activeCourseDefault)}
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg cursor-pointer ${
-                    isCloudConnected || isDemoSession
-                      ? 'bg-blue-600 text-white hover:bg-blue-700'
-                      : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Upload Lecture Note</span>
-                </button>
+                </div>
               </div>
-            </div>
+            )
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {filteredNotes.map((note) => {

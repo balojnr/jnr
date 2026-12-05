@@ -3,50 +3,63 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>KlasVault — Private Lecture Note Vault &amp; AI Study Companion</title>
+    <title>KlasVault — AI Study Vault, Course Notes, Quizzes &amp; Flashcards</title>
     <meta name="theme-color" content="#0B1120" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="KlasVault" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="robots" content="index, follow" />
     <meta name="google-site-verification" content="D-xQnhJekINxqb_qibYS4csKfiTt4J3Ca1Aqt1gxnak" />
     <meta name="author" content="Bisola Balogun" />
-    <link rel="canonical" href="https://klasvault.ai.studio/" />
+    <meta
+      name="keywords"
+      content="KlasVault, KlasVault study app, university course notes, AI flashcards, student study vault, McPherson University notes"
+    />
+    <link rel="canonical" href="https://klasvault.vercel.app/" />
     <meta
       name="description"
-      content="KlasVault &amp; Intense Building (IB) — AI-powered Quant Lab, CGPA tracker, and study workspace for McPherson University students, founded by Bisola Balogun."
+      content="Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault."
     />
     <meta
       property="og:title"
-      content="KlasVault — Private Lecture Note Vault &amp; AI Study Companion"
+      content="KlasVault — AI Study Vault, Course Notes, Quizzes &amp; Flashcards"
     />
     <meta
       property="og:description"
-      content="KlasVault &amp; Intense Building (IB) — AI-powered Quant Lab, CGPA tracker, and study workspace for McPherson University students, founded by Bisola Balogun."
+      content="Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault."
     />
-    <meta property="og:url" content="https://klasvault.ai.studio/" />
+    <meta property="og:url" content="https://klasvault.vercel.app/" />
     <meta property="og:site_name" content="KlasVault" />
     <meta property="og:type" content="website" />
+    <meta property="og:image" content="https://klasvault.vercel.app/pwa-512x512.png" />
+    <meta property="og:image:width" content="512" />
+    <meta property="og:image:height" content="512" />
+    <meta
+      property="og:image:alt"
+      content="KlasVault — AI Study Vault, Course Notes, Quizzes &amp; Flashcards"
+    />
     <meta name="twitter:card" content="summary_large_image" />
     <meta
       name="twitter:title"
-      content="KlasVault — Private Lecture Note Vault &amp; AI Study Companion"
+      content="KlasVault — AI Study Vault, Course Notes, Quizzes &amp; Flashcards"
     />
     <meta
       name="twitter:description"
-      content="KlasVault &amp; Intense Building (IB) — AI-powered Quant Lab, CGPA tracker, and study workspace for McPherson University students, founded by Bisola Balogun."
+      content="Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault."
     />
+    <meta name="twitter:image" content="https://klasvault.vercel.app/pwa-512x512.png" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@type": "WebApplication",
         "name": "KlasVault",
         "alternateName": "KlasVault & Intense Building (IB)",
-        "url": "https://klasvault.ai.studio/",
+        "url": "https://klasvault.vercel.app/",
         "applicationCategory": "EducationalApplication",
         "operatingSystem": "All",
-        "description": "KlasVault & Intense Building (IB) — AI-powered Quant Lab, CGPA tracker, and study workspace for McPherson University students, founded by Bisola Balogun.",
+        "description": "Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault.",
         "author": {
           "@type": "Person",
           "name": "Bisola Balogun"
@@ -71,6 +84,12 @@
   </head>
   <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-blue-600/20 selection:text-blue-400">
     <div id="root"></div>
+    <noscript>
+      <main style="max-width:720px;margin:48px auto;padding:24px;font-family:system-ui,sans-serif;">
+        <h1>KlasVault</h1>
+        <p>Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault.</p>
+      </main>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

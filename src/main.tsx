@@ -9,19 +9,36 @@ if (typeof window !== 'undefined') {
     const reason = event.reason;
     const msg = reason instanceof Error ? reason.message : String(reason || '');
     const stack = reason instanceof Error ? reason.stack || '' : '';
-    if (msg.includes('WebSocket closed without opened') || stack.includes('@vite/client')) {
+    if (
+      msg.includes('WebSocket closed without opened') ||
+      msg.includes('send was called before connect') ||
+      stack.includes('@vite/client')
+    ) {
       event.preventDefault();
     }
   });
 }
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  registerSW({
-    immediate: true,
-    onRegisterError(error) {
-      console.warn('Service worker registration warning:', error);
-    },
-  });
+  if (import.meta.env.PROD) {
+    registerSW({
+      immediate: true,
+      onRegisterError(error) {
+        console.warn('Service worker registration warning:', error);
+      },
+    });
+  } else {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((registrations) => {
+        for (const registration of registrations) {
+          void registration.unregister();
+        }
+      })
+      .catch(() => {
+        // Ignore service worker cleanup errors in restricted contexts
+      });
+  }
 }
 
 createRoot(document.getElementById('root')!).render(

@@ -1,4 +1,4 @@
-import { VAULT_LIMITS } from '../types/vault';
+import { VAULT_LIMITS } from '../types/vault.ts';
 
 export const LEGACY_PPT_ERROR =
   'Legacy .ppt format detected—please save as .pptx or PDF in PowerPoint/WPS and re-upload.';

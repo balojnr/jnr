@@ -1834,10 +1834,15 @@ async function startServer() {
           transform(code: string, id: string) {
             if (id.endsWith('vite/dist/client/client.mjs') || id.includes('@vite/client')) {
               return {
-                code: code.replace(
-                  'transport.connect(createHMRHandler(handleMessage));',
-                  '/* Vite HMR WebSocket disabled */'
-                ),
+                code: code
+                  .replace(
+                    'transport.connect(createHMRHandler(handleMessage));',
+                    '/* Vite HMR WebSocket disabled */'
+                  )
+                  .replace(
+                    'else throw new SendBeforeConnectError("send was called before connect");',
+                    'else return;'
+                  ),
                 map: null,
               };
             }

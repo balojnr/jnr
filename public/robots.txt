@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://klasvault.ai.studio/sitemap.xml
+Sitemap: https://klasvault.vercel.app/sitemap.xml
