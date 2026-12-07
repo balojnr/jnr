@@ -298,11 +298,29 @@ export function LibraryView({
     : undefined;
   const activeCourseDefault =
     filter !== 'all' && filter !== 'recent' ? filter : undefined;
+  const showWorkspaceChrome =
+    isCloudConnected ||
+    isDemoSession ||
+    notes.length > 0 ||
+    courses.length > 0 ||
+    Boolean(searchQuery.trim()) ||
+    filter !== 'all';
 
   return (
-    <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-6">
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+    <div
+      className={`${
+        showWorkspaceChrome ? 'max-w-7xl' : 'max-w-5xl'
+      } mx-auto w-full px-4 sm:px-6 py-6 sm:py-8`}
+    >
+      <div
+        className={
+          showWorkspaceChrome
+            ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
+            : 'space-y-6'
+        }
+      >
         {/* Left Sidebar — Modular Private Vault Section */}
+        {showWorkspaceChrome && (
         <aside className="lg:col-span-3 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-5 lg:sticky lg:top-24">
           <div className="space-y-2">
             <div className="flex items-center justify-between px-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -493,10 +511,12 @@ export function LibraryView({
             )}
           </div>
         </aside>
+        )}
 
         {/* Main Library Column */}
-        <section className="lg:col-span-9 space-y-5">
+        <section className={showWorkspaceChrome ? 'lg:col-span-9 space-y-5' : 'space-y-5'}>
           {/* Search + Filter + Quick Upload Toolbar */}
+          {showWorkspaceChrome && (
           <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -555,6 +575,7 @@ export function LibraryView({
               </button>
             </div>
           </div>
+          )}
 
           {actionError && (
             <div
