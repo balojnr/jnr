@@ -21,13 +21,13 @@ import {
   uploadBytesResumable,
 } from 'firebase/storage';
 import {
-  db,
   firebaseApp,
   getCurrentIdToken,
   handleFirestoreError,
   isFirestoreUnavailableError,
   OperationType,
-  storage,
+  requireFirebaseStorage,
+  requireFirestoreDb,
 } from './firebase';
 import {
   getFileBlob,
@@ -62,7 +62,7 @@ import {
 
 export async function ensureUserProfile(user: User): Promise<void> {
   const path = `users/${user.uid}`;
-  const ref = doc(db, 'users', user.uid);
+  const ref = doc(requireFirestoreDb(), 'users', user.uid);
   const displayName = (user.displayName || user.email?.split('@')[0] || 'Student').slice(
     0,
     VAULT_LIMITS.DISPLAY_NAME_MAX
@@ -143,7 +143,7 @@ export async function createCloudCourse(
   const safeId = sanitizeId(courseId);
   const path = `users/${safeUid}/courses/${safeId}`;
   try {
-    await setDoc(doc(db, 'users', safeUid, 'courses', safeId), {
+    await setDoc(doc(requireFirestoreDb(), 'users', safeUid, 'courses', safeId), {
       ownerId: safeUid,
       visibility: 'private',
       code: normalizeCourseCode(code),
@@ -178,7 +178,7 @@ export async function createCloudNote(note: LectureNote, ownerId: string): Promi
     payload.personalNotes = note.personalNotes.slice(0, VAULT_LIMITS.PERSONAL_NOTES_MAX);
   }
   try {
-    await setDoc(doc(db, 'users', safeUid, 'notes', safeId), payload);
+    await setDoc(doc(requireFirestoreDb(), 'users', safeUid, 'notes', safeId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -199,7 +199,7 @@ export async function updateCloudNote(
   const safeId = sanitizeId(noteId);
   const path = `users/${safeUid}/notes/${safeId}`;
   try {
-    await updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+    await updateDoc(doc(requireFirestoreDb(), 'users', safeUid, 'notes', safeId), {
       courseCode: normalizeCourseCode(patch.courseCode),
       title: (patch.title.trim() || 'Lecture Note').slice(0, VAULT_LIMITS.TITLE_MAX),
       contentText: (patch.contentText || '').slice(0, VAULT_LIMITS.CONTENT_TEXT_MAX),
@@ -222,7 +222,7 @@ export async function markCloudNoteMastered(
   const safeId = sanitizeId(noteId);
   const path = `users/${safeUid}/notes/${safeId}`;
   try {
-    await updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+    await updateDoc(doc(requireFirestoreDb(), 'users', safeUid, 'notes', safeId), {
       mastered: true,
       masteredAtMs: Date.now(),
       lastQuizScore: Math.max(0, Math.min(20, Math.round(score))),
@@ -241,7 +241,7 @@ export async function saveCloudQuizAttempt(
   const safeUid = sanitizeId(ownerId);
   const safeAttemptId = sanitizeId(attempt.id);
   const path = `users/${safeUid}/attempts/${safeAttemptId}`;
-  const ref = doc(db, 'users', safeUid, 'attempts', safeAttemptId);
+  const ref = doc(requireFirestoreDb(), 'users', safeUid, 'attempts', safeAttemptId);
 
   try {
     let existingSnap = null;
@@ -345,11 +345,11 @@ export async function uploadCloudNoteFile(
   if (signal?.aborted) return 'failed';
 
   // 1. Upload to Firebase Storage under users/{uid}/uploads/... when Storage bucket is configured
-  const storageBucket = firebaseApp.options.storageBucket?.trim();
+  const storageBucket = firebaseApp?.options.storageBucket?.trim();
   if (storageBucket) {
     try {
       onProgress?.(78);
-      const fileRef = storageRef(storage, objectPath);
+      const fileRef = storageRef(requireFirebaseStorage(), objectPath);
       const task = uploadBytesResumable(fileRef, file, {
         contentType: note.mimeType || 'application/octet-stream',
       });
@@ -423,7 +423,7 @@ export async function uploadCloudNoteFile(
       });
 
       await withUploadTimeout(
-        updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+        updateDoc(doc(requireFirestoreDb(), 'users', safeUid, 'notes', safeId), {
           storagePath: objectPath.slice(0, 500),
           updatedAt: serverTimestamp(),
         }),
@@ -453,7 +453,7 @@ export async function uploadCloudNoteFile(
                   (i + 1) * FILE_CHUNK_CHAR_SIZE
                 );
                 const chunkId = sanitizeId(`chunk_${String(i).padStart(3, '0')}`);
-                return setDoc(doc(db, 'users', safeUid, 'notes', safeId, 'chunks', chunkId), {
+                return setDoc(doc(requireFirestoreDb(), 'users', safeUid, 'notes', safeId, 'chunks', chunkId), {
                   ownerId: safeUid,
                   noteId: safeId,
                   index: i,
@@ -467,7 +467,7 @@ export async function uploadCloudNoteFile(
           );
 
           await withUploadTimeout(
-            updateDoc(doc(db, 'users', safeUid, 'notes', safeId), {
+            updateDoc(doc(requireFirestoreDb(), 'users', safeUid, 'notes', safeId), {
               fileChunkCount: totalChunks,
               updatedAt: serverTimestamp(),
             }),
@@ -495,11 +495,12 @@ export async function downloadCloudNoteFile(
 
   if (note.storagePath) {
     try {
-      const fileRef = storageRef(storage, note.storagePath);
+      const activeStorage = requireFirebaseStorage();
+      const fileRef = storageRef(activeStorage, note.storagePath);
       return await getStorageBlob(fileRef);
     } catch {
       try {
-        const url = await getDownloadURL(storageRef(storage, note.storagePath));
+        const url = await getDownloadURL(storageRef(requireFirebaseStorage(), note.storagePath));
         const res = await fetch(url);
         if (res.ok) return await res.blob();
       } catch {
@@ -512,7 +513,7 @@ export async function downloadCloudNoteFile(
     try {
       const chunksSnap = await getDocs(
         query(
-          collection(db, 'users', safeUid, 'notes', safeId, 'chunks'),
+          collection(requireFirestoreDb(), 'users', safeUid, 'notes', safeId, 'chunks'),
           where('ownerId', '==', safeUid)
         )
       );
@@ -566,7 +567,7 @@ export async function deleteCloudNote(ownerId: string, note: LectureNote): Promi
   try {
     if (note.storagePath) {
       try {
-        await deleteObject(storageRef(storage, note.storagePath));
+        await deleteObject(storageRef(requireFirebaseStorage(), note.storagePath));
       } catch {
         // Ignore missing storage object
       }
@@ -576,7 +577,7 @@ export async function deleteCloudNote(ownerId: string, note: LectureNote): Promi
       try {
         const chunksSnap = await getDocs(
           query(
-            collection(db, 'users', safeUid, 'notes', safeId, 'chunks'),
+            collection(requireFirestoreDb(), 'users', safeUid, 'notes', safeId, 'chunks'),
             where('ownerId', '==', safeUid)
           )
         );
@@ -586,7 +587,7 @@ export async function deleteCloudNote(ownerId: string, note: LectureNote): Promi
       }
     }
 
-    await deleteDoc(doc(db, 'users', safeUid, 'notes', safeId));
+    await deleteDoc(doc(requireFirestoreDb(), 'users', safeUid, 'notes', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -599,7 +600,7 @@ export async function saveCloudChatSession(
   const safeUid = sanitizeId(ownerId);
   const safeId = sanitizeId(session.id);
   const path = `users/${safeUid}/chats/${safeId}`;
-  const ref = doc(db, 'users', safeUid, 'chats', safeId);
+  const ref = doc(requireFirestoreDb(), 'users', safeUid, 'chats', safeId);
 
   const encoder = new TextEncoder();
   const candidateMessages = session.messages
@@ -677,7 +678,7 @@ export async function deleteCloudChatSession(ownerId: string, chatId: string): P
   const safeId = sanitizeId(chatId);
   const path = `users/${safeUid}/chats/${safeId}`;
   try {
-    await deleteDoc(doc(db, 'users', safeUid, 'chats', safeId));
+    await deleteDoc(doc(requireFirestoreDb(), 'users', safeUid, 'chats', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -712,7 +713,7 @@ export async function createCloudTodo(ownerId: string, todo: StudyTodoItem): Pro
   }
 
   try {
-    await setDoc(doc(db, 'users', safeUid, 'todos', safeId), payload);
+    await setDoc(doc(requireFirestoreDb(), 'users', safeUid, 'todos', safeId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -727,7 +728,7 @@ export async function toggleCloudTodo(
   const safeId = sanitizeId(todoId);
   const path = `users/${safeUid}/todos/${safeId}`;
   try {
-    await updateDoc(doc(db, 'users', safeUid, 'todos', safeId), {
+    await updateDoc(doc(requireFirestoreDb(), 'users', safeUid, 'todos', safeId), {
       completed,
       completedAtMs: completed ? Date.now() : 0,
       updatedAt: serverTimestamp(),
@@ -742,7 +743,7 @@ export async function deleteCloudTodo(ownerId: string, todoId: string): Promise<
   const safeId = sanitizeId(todoId);
   const path = `users/${safeUid}/todos/${safeId}`;
   try {
-    await deleteDoc(doc(db, 'users', safeUid, 'todos', safeId));
+    await deleteDoc(doc(requireFirestoreDb(), 'users', safeUid, 'todos', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -771,7 +772,7 @@ export async function createCloudFlashcard(ownerId: string, card: Flashcard): Pr
   }
 
   try {
-    await setDoc(doc(db, 'users', safeUid, 'flashcards', safeId), payload);
+    await setDoc(doc(requireFirestoreDb(), 'users', safeUid, 'flashcards', safeId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -792,7 +793,7 @@ export async function reviewCloudFlashcard(
   const safeId = sanitizeId(cardId);
   const path = `users/${safeUid}/flashcards/${safeId}`;
   try {
-    await updateDoc(doc(db, 'users', safeUid, 'flashcards', safeId), {
+    await updateDoc(doc(requireFirestoreDb(), 'users', safeUid, 'flashcards', safeId), {
       intervalDays: Math.max(0, Math.min(3650, Math.round(patch.intervalDays))),
       repetitions: Math.max(0, Math.min(1000, Math.round(patch.repetitions))),
       easeFactor: Math.max(1.3, Math.min(5.0, Number(patch.easeFactor))),
@@ -810,7 +811,7 @@ export async function deleteCloudFlashcard(ownerId: string, cardId: string): Pro
   const safeId = sanitizeId(cardId);
   const path = `users/${safeUid}/flashcards/${safeId}`;
   try {
-    await deleteDoc(doc(db, 'users', safeUid, 'flashcards', safeId));
+    await deleteDoc(doc(requireFirestoreDb(), 'users', safeUid, 'flashcards', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -841,7 +842,7 @@ export async function createCloudAssessment(
   }
 
   try {
-    await setDoc(doc(db, 'users', safeUid, 'assessments', safeId), payload);
+    await setDoc(doc(requireFirestoreDb(), 'users', safeUid, 'assessments', safeId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -871,7 +872,7 @@ export async function updateCloudAssessment(
     updatedAt: serverTimestamp(),
   };
   try {
-    await updateDoc(doc(db, 'users', safeUid, 'assessments', safeId), payload);
+    await updateDoc(doc(requireFirestoreDb(), 'users', safeUid, 'assessments', safeId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -882,7 +883,7 @@ export async function deleteCloudAssessment(ownerId: string, assessmentId: strin
   const safeId = sanitizeId(assessmentId);
   const path = `users/${safeUid}/assessments/${safeId}`;
   try {
-    await deleteDoc(doc(db, 'users', safeUid, 'assessments', safeId));
+    await deleteDoc(doc(requireFirestoreDb(), 'users', safeUid, 'assessments', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

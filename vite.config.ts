@@ -2,8 +2,11 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
+import { fileURLToPath } from 'url';
+import { defineConfig } from 'vite';
+import { VitePWA } from 'vite-plugin-pwa';
+
+const configDir = path.dirname(fileURLToPath(import.meta.url));
 
 function escapeHtmlAttr(value: string): string {
   return value
@@ -14,13 +17,20 @@ function escapeHtmlAttr(value: string): string {
 }
 
 export default defineConfig(() => {
-  const googleVerificationToken = (
+  const rawVerification = (
     process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION ||
     process.env.VITE_GOOGLE_SITE_VERIFICATION ||
     ''
   ).trim();
+  const verificationTokens = rawVerification
+    ? rawVerification
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+    : [];
 
   return {
+    base: '/',
     envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
     plugins: [
       react(),
@@ -28,15 +38,19 @@ export default defineConfig(() => {
       {
         name: 'google-site-verification-meta',
         transformIndexHtml(html: string): string {
-          if (!googleVerificationToken) {
+          if (verificationTokens.length === 0) {
             return html;
           }
-          const metaTag = `<meta name="google-site-verification" content="${escapeHtmlAttr(googleVerificationToken)}" />`;
-          const existingMetaRe = /<meta\s+name=["']google-site-verification["'][^>]*>/i;
-          if (existingMetaRe.test(html)) {
-            return html.replace(existingMetaRe, metaTag);
+          const tagsToInsert = verificationTokens
+            .filter((token) => !html.includes(`content="${escapeHtmlAttr(token)}"`))
+            .map(
+              (token) =>
+                `    <meta name="google-site-verification" content="${escapeHtmlAttr(token)}" />`
+            );
+          if (tagsToInsert.length === 0) {
+            return html;
           }
-          return html.replace('</head>', `    ${metaTag}\n  </head>`);
+          return html.replace('</head>', `${tagsToInsert.join('\n')}\n  </head>`);
         },
       },
       VitePWA({
@@ -93,8 +107,8 @@ export default defineConfig(() => {
               handler: 'CacheFirst',
               options: {
                 cacheName: 'google-fonts-stylesheets',
-                expiration: {maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365},
-                cacheableResponse: {statuses: [0, 200]},
+                expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
               },
             },
             {
@@ -102,8 +116,8 @@ export default defineConfig(() => {
               handler: 'CacheFirst',
               options: {
                 cacheName: 'google-fonts-webfonts',
-                expiration: {maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 365},
-                cacheableResponse: {statuses: [0, 200]},
+                expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
               },
             },
           ],
@@ -122,18 +136,18 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(configDir, 'dist');
+          const srcAssets = path.resolve(configDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
         },
       },
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(configDir, '.'),
       },
     },
     server: {

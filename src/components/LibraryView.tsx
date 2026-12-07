@@ -303,7 +303,7 @@ export function LibraryView({
     <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-6">
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Sidebar — Modular Private Vault Section */}
-        <aside className="lg:col-span-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-5 lg:sticky lg:top-24">
+        <aside className="lg:col-span-3 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-5 lg:sticky lg:top-24">
           <div className="space-y-2">
             <div className="flex items-center justify-between px-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
               <span className="inline-flex items-center gap-1.5">
@@ -497,7 +497,7 @@ export function LibraryView({
         {/* Main Library Column */}
         <section className="lg:col-span-9 space-y-5">
           {/* Search + Filter + Quick Upload Toolbar */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -505,7 +505,7 @@ export function LibraryView({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search your private notes by title, course code, or topic..."
-                className="w-full pl-10 pr-9 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+                className="w-full pl-10 pr-9 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-[#2563EB]"
               />
               {searchQuery && (
                 <button
@@ -772,16 +772,16 @@ export function LibraryView({
           {/* Notes Grid or Clean Crawl-Ready Landing / Empty State */}
           {filteredNotes.length === 0 ? (
             notes.length === 0 && !searchQuery && filter === 'all' ? (
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 sm:p-10 space-y-8">
+              <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-8 sm:p-10 space-y-8">
                 <div className="text-center max-w-2xl mx-auto space-y-3">
-                  <div className="mx-auto w-11 h-11 rounded-lg bg-blue-600/10 border border-blue-500/20 flex items-center justify-center">
-                    <BookOpen className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                  <div className="mx-auto w-11 h-11 rounded-lg bg-[#2563EB]/15 border border-[#2563EB]/30 flex items-center justify-center">
+                    <BookOpen className="w-5 h-5 text-[#2563EB] dark:text-blue-400" />
                   </div>
-                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+                  <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-100 text-balance">
                     KlasVault
                   </h1>
-                  <p className="text-sm font-medium text-blue-600 dark:text-blue-400">
-                    AI Study Vault, Course Notes, Quizzes &amp; Flashcards
+                  <p className="text-sm sm:text-base font-medium text-[#2563EB] dark:text-blue-400 text-balance">
+                    AI-Powered Study Vault for University Course Handouts, Flashcards &amp; Practice Quizzes
                   </p>
                   <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                     Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault—built for fast exam revision both online and offline.
@@ -792,68 +792,68 @@ export function LibraryView({
                       <button
                         type="button"
                         onClick={onConnectCloud}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-[#2563EB] text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        <Cloud className="w-4 h-4" />
-                        <span>Sign In / Create Account</span>
+                        <Cloud className="w-4 h-4 shrink-0" />
+                        <span>Sign In / Get Started</span>
                       </button>
                     )}
                     {!isCloudConnected && !isDemoSession && onStartDemoSession && (
                       <button
                         type="button"
                         onClick={onStartDemoSession}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                        <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
                         <span>Demo / Guest Mode</span>
                       </button>
                     )}
                     <button
                       type="button"
                       onClick={() => onOpenUpload(activeCourseDefault)}
-                      className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                         isCloudConnected || isDemoSession
-                          ? 'bg-blue-600 text-white hover:bg-blue-700'
+                          ? 'bg-[#2563EB] text-white hover:bg-blue-700'
                           : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
                       }`}
                     >
-                      <Plus className="w-4 h-4" />
+                      <Plus className="w-4 h-4 shrink-0" />
                       <span>Upload Lecture Note</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-6 border-t border-slate-200 dark:border-slate-800 text-left">
-                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-1">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B1120] p-4 space-y-1.5">
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Private University Course Vault
+                      PDF/DOCX/PPTX Handout Vault
                     </h2>
                     <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                       Save PDFs, Word documents (.docx), PowerPoint lecture decks (.pptx), and whiteboard photos sorted neatly by course code.
                     </p>
                   </div>
 
-                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-1">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B1120] p-4 space-y-1.5">
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      5-Question Practice Quizzes &amp; Quant Lab
+                      5-Q AI Quiz Generator
                     </h2>
                     <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                      Turn lecture notes into exam-style 5-Q quizzes and step-by-step Practice Calculations with instant feedback.
+                      Turn lecture notes into exam-style 5-question practice quizzes and step-by-step Quant Lab calculations with instant feedback.
                     </p>
                   </div>
 
-                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-1">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B1120] p-4 space-y-1.5">
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Spaced-Repetition Flashcards &amp; AI Study Chat
+                      Smart Flashcards
                     </h2>
                     <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                      Review due flashcards, ask AI questions grounded in your attached handouts, and run Exam Cram across full course folders.
+                      Review spaced-repetition flashcards, ask AI questions grounded in your attached handouts, and run Exam Cram across course folders.
                     </p>
                   </div>
 
-                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-1">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B1120] p-4 space-y-1.5">
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Offline-Ready Notes &amp; Study Planner
+                      Offline-Ready Study Planner
                     </h2>
                     <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                       Cache saved lecture files, flashcards, and quizzes on your phone for studying without mobile data, plus track deadlines and GPA.

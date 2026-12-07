@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Eye, EyeOff, Loader2, Lock, Mail, Sparkles, UserCheck, X } from 'lucide-react';
 import {
+  firebaseConfigStatus,
   formatFirebaseAuthError,
   sendPasswordReset,
   signInWithEmail,
@@ -142,7 +143,7 @@ export function AuthModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden"
+        className="w-full max-w-md bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden"
       >
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
           <div>
@@ -168,12 +169,25 @@ export function AuthModal({
         </div>
 
         <div className="p-6 space-y-5">
+          {!firebaseConfigStatus.isValid && (
+            <div
+              role="status"
+              className="px-3.5 py-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200 leading-relaxed"
+            >
+              Cloud sign-in is not configured yet
+              {firebaseConfigStatus.missingKeys.length > 0
+                ? ` (missing ${firebaseConfigStatus.missingKeys.join(', ')})`
+                : ''}
+              . You can launch Demo / Guest Mode below to use your local study vault right away.
+            </div>
+          )}
+
           {/* Google Sign-In */}
           <button
             type="button"
-            disabled={Boolean(submitting)}
+            disabled={Boolean(submitting) || !firebaseConfigStatus.isValid}
             onClick={() => void handleGoogleSignIn()}
-            className="w-full flex items-center justify-center gap-2.5 px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer disabled:opacity-50"
+            className="w-full flex items-center justify-center gap-2.5 px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer disabled:opacity-50"
           >
             {submitting === 'google' ? (
               <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
@@ -353,8 +367,8 @@ export function AuthModal({
 
             <button
               type="submit"
-              disabled={Boolean(submitting)}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 transition-colors cursor-pointer"
+              disabled={Boolean(submitting) || !firebaseConfigStatus.isValid}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold bg-[#2563EB] text-white hover:bg-blue-700 disabled:opacity-50 transition-colors cursor-pointer"
             >
               {submitting === 'email' && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>

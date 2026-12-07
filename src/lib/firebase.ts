@@ -1,4 +1,4 @@
-import { getApp, getApps, initializeApp, type FirebaseOptions } from 'firebase/app';
+import { getApp, getApps, initializeApp, type FirebaseApp, type FirebaseOptions } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
   getAuth,
@@ -10,6 +10,7 @@ import {
   signInWithRedirect,
   signOut,
   updateProfile,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import {
@@ -21,7 +22,7 @@ import {
   persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
-import { getStorage } from 'firebase/storage';
+import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import bundledAppletConfig from '../../firebase-applet-config.json';
 
 interface EnvFirebaseValues {
@@ -35,8 +36,13 @@ interface EnvFirebaseValues {
 }
 
 function pickEnv(primary?: string, secondary?: string): string {
-  if (typeof primary === 'string' && primary.trim()) return primary.trim();
-  if (typeof secondary === 'string' && secondary.trim()) return secondary.trim();
+  for (const candidate of [primary, secondary]) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (trimmed && trimmed !== 'undefined' && trimmed !== 'null') {
+      return trimmed;
+    }
+  }
   return '';
 }
 
@@ -152,26 +158,7 @@ function resolveFirebaseSetup(): {
 
 const resolvedSetup = resolveFirebaseSetup();
 
-export const firebaseConfigStatus = {
-  source: resolvedSetup.source,
-  isValid: resolvedSetup.isValid,
-  missingKeys: resolvedSetup.missingKeys,
-  projectId: resolvedSetup.options.projectId || '',
-  authDomain: resolvedSetup.options.authDomain || '',
-  databaseId: resolvedSetup.databaseId || '(default)',
-};
-
-export const firebaseApp =
-  getApps().length > 0 ? getApp() : initializeApp(resolvedSetup.options);
-
-console.info(
-  '[KlasVault Firebase] Active projectId:',
-  firebaseApp.options.projectId,
-  '| databaseId:',
-  resolvedSetup.databaseId || '(default)'
-);
-
-function createFirestoreInstance(app: typeof firebaseApp, databaseId?: string): Firestore {
+function createFirestoreInstance(app: FirebaseApp, databaseId?: string): Firestore {
   try {
     const firestoreSettings = {
       experimentalAutoDetectLongPolling: true,
@@ -187,12 +174,61 @@ function createFirestoreInstance(app: typeof firebaseApp, databaseId?: string): 
   }
 }
 
-export const db = createFirestoreInstance(firebaseApp, resolvedSetup.databaseId);
+let initializedApp: FirebaseApp | null = null;
+let initializedDb: Firestore | null = null;
+let initializedAuth: Auth | null = null;
+let initializedStorage: FirebaseStorage | null = null;
+let initError: string | null = null;
 
-export const auth = getAuth(firebaseApp);
-export const storage = getStorage(firebaseApp);
+if (resolvedSetup.isValid) {
+  try {
+    initializedApp =
+      getApps().length > 0 ? getApp() : initializeApp(resolvedSetup.options);
+    initializedDb = createFirestoreInstance(initializedApp, resolvedSetup.databaseId);
+    initializedAuth = getAuth(initializedApp);
+    initializedStorage = getStorage(initializedApp);
+    console.info(
+      '[KlasVault Firebase] Active projectId:',
+      initializedApp.options.projectId,
+      '| databaseId:',
+      resolvedSetup.databaseId || '(default)'
+    );
+  } catch (err) {
+    initError = err instanceof Error ? err.message : String(err || 'Firebase initialization failed');
+    console.error('[KlasVault Firebase] Safe fallback triggered:', initError);
+  }
+}
+
+export const firebaseConfigStatus = {
+  source: resolvedSetup.source,
+  isValid: resolvedSetup.isValid && Boolean(initializedApp && initializedAuth && initializedDb),
+  missingKeys: resolvedSetup.missingKeys,
+  initError,
+  projectId: resolvedSetup.options.projectId || '',
+  authDomain: resolvedSetup.options.authDomain || '',
+  databaseId: resolvedSetup.databaseId || '(default)',
+};
+
+export const firebaseApp = initializedApp;
+export const db = initializedDb;
+export const auth = initializedAuth;
+export const storage = initializedStorage;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function requireFirestoreDb(): Firestore {
+  if (!db) {
+    throw new Error('Cloud Firestore is not configured on this deployment.');
+  }
+  return db;
+}
+
+export function requireFirebaseStorage(): FirebaseStorage {
+  if (!storage) {
+    throw new Error('Firebase Storage is not configured on this deployment.');
+  }
+  return storage;
+}
 
 export function extractFirebaseErrorCode(error: unknown): string {
   if (typeof error === 'object' && error !== null && 'code' in error) {
@@ -267,9 +303,23 @@ export function formatExactError(error: unknown): string {
   return code && !lower.startsWith(code.toLowerCase()) ? `${code}: ${cleanMessage}` : cleanMessage;
 }
 
+function requireFirebaseAuth(): Auth {
+  if (!auth) {
+    const missing =
+      firebaseConfigStatus.missingKeys.length > 0
+        ? `Missing keys: ${firebaseConfigStatus.missingKeys.join(', ')}. `
+        : '';
+    throw new Error(
+      `Cloud authentication is not configured on this deployment. ${missing}Use Demo / Guest Mode or add Firebase environment variables.`
+    );
+  }
+  return auth;
+}
+
 export async function signInWithGoogle(): Promise<User | null> {
+  const activeAuth = requireFirebaseAuth();
   try {
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(activeAuth, googleProvider);
     return result.user;
   } catch (err) {
     const code = extractFirebaseErrorCode(err);
@@ -277,7 +327,7 @@ export async function signInWithGoogle(): Promise<User | null> {
       code === 'auth/popup-blocked' ||
       code === 'auth/operation-not-supported-in-this-environment'
     ) {
-      await signInWithRedirect(auth, googleProvider);
+      await signInWithRedirect(activeAuth, googleProvider);
       return null;
     }
     throw err;
@@ -285,6 +335,7 @@ export async function signInWithGoogle(): Promise<User | null> {
 }
 
 export async function completeGoogleRedirectSignIn(): Promise<User | null> {
+  if (!auth) return null;
   try {
     const result = await getRedirectResult(auth);
     return result?.user ?? null;
@@ -294,7 +345,7 @@ export async function completeGoogleRedirectSignIn(): Promise<User | null> {
 }
 
 export async function getCurrentIdToken(forceRefresh = false): Promise<string | null> {
-  const user = auth.currentUser;
+  const user = auth?.currentUser;
   if (!user) return null;
   try {
     return await user.getIdToken(forceRefresh);
@@ -304,7 +355,7 @@ export async function getCurrentIdToken(forceRefresh = false): Promise<string | 
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
-  const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+  const result = await signInWithEmailAndPassword(requireFirebaseAuth(), email.trim(), password);
   return result.user;
 }
 
@@ -313,7 +364,11 @@ export async function signUpWithEmail(
   password: string,
   displayName?: string
 ): Promise<User> {
-  const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const result = await createUserWithEmailAndPassword(
+    requireFirebaseAuth(),
+    email.trim(),
+    password
+  );
   const cleanName = displayName?.trim();
   if (cleanName) {
     try {
@@ -326,10 +381,11 @@ export async function signUpWithEmail(
 }
 
 export async function sendPasswordReset(email: string): Promise<void> {
-  await sendPasswordResetEmail(auth, email.trim());
+  await sendPasswordResetEmail(requireFirebaseAuth(), email.trim());
 }
 
 export async function signOutCurrentUser(): Promise<void> {
+  if (!auth) return;
   await signOut(auth);
 }
 
@@ -367,13 +423,13 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -459,6 +515,7 @@ async function diagnoseFirestoreOfflineReason(): Promise<'service_disabled' | 'd
 let connectionDiagnosticPromise: Promise<void> | null = null;
 
 export async function diagnoseFirestoreSetupOnce(): Promise<void> {
+  if (!db) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return;
   }

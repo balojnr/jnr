@@ -16,11 +16,17 @@ export function getAllowedOrigins(env: NodeJS.ProcessEnv = process.env): Set<str
     'http://localhost:3000',
     'http://127.0.0.1:3000',
     'https://localhost:3000',
+    'https://klasvault.vercel.app',
+    'https://klasvault.ai.studio',
   ]);
   const candidates = [
     env.APP_URL,
     env.ALLOWED_ORIGINS,
     env.VITE_APP_URL,
+    env.VERCEL_URL ? `https://${env.VERCEL_URL}` : undefined,
+    env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : undefined,
   ];
   for (const raw of candidates) {
     if (!raw) continue;
@@ -88,11 +94,12 @@ export function createCorsMiddleware(allowedOrigins = getAllowedOrigins()) {
 
 export function createSecurityHeadersMiddleware() {
   return helmet({
-    // Keep AI Studio preview iframe and Firebase Google Sign-In popup functional
+    // Keep AI Studio preview iframe, Google Search Console live test, and Firebase Google Sign-In popup functional
     frameguard: false,
     contentSecurityPolicy: false,
     crossOriginOpenerPolicy: false,
     crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: false,
     referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
   });
 }

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "headers": [
+    {
+      "source": "/sw.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+      ]
+    },
+    {
+      "source": "/manifest.json",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+      ]
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/((?!api/|assets/|src/assets/|_next/static/|robots\\.txt|sitemap\\.xml|manifest\\.json|sw\\.js|workbox-.*|favicon\\.ico|icon\\.svg|apple-touch-icon\\.png|pwa-.*\\.png|google[a-zA-Z0-9_-]+\\.html|.*\\.(?:css|js|mjs|map|png|svg|jpg|jpeg|webp|ico|woff|woff2|json|txt|xml)$).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

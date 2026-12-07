@@ -172,12 +172,27 @@ function hydrateSessionMessages(
   });
 }
 
+function safeStorageGet(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+}
+
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    const saved =
-      window.localStorage.getItem('klasvault_theme') ||
-      window.localStorage.getItem('docvault_theme');
+    const saved = safeStorageGet('klasvault_theme') || safeStorageGet('docvault_theme');
     return saved ? saved === 'dark' : true;
   });
 
@@ -194,8 +209,7 @@ export default function App() {
   const [dismissedSetupNotice, setDismissedSetupNotice] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [demoSessionId, setDemoSessionId] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null;
-    const saved = window.localStorage.getItem('klasvault_demo_session_id');
+    const saved = safeStorageGet('klasvault_demo_session_id');
     return saved && saved.startsWith('demo_user_') ? saved : null;
   });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -463,10 +477,10 @@ export default function App() {
     const root = document.documentElement;
     if (darkMode) {
       root.classList.add('dark');
-      window.localStorage.setItem('klasvault_theme', 'dark');
+      safeStorageSet('klasvault_theme', 'dark');
     } else {
       root.classList.remove('dark');
-      window.localStorage.setItem('klasvault_theme', 'light');
+      safeStorageSet('klasvault_theme', 'light');
     }
   }, [darkMode]);
 
@@ -542,11 +556,41 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!auth || !firebaseConfigStatus.isValid) {
+      const savedDemo = safeStorageGet('klasvault_demo_session_id');
+      const activeDemo = savedDemo && savedDemo.startsWith('demo_user_') ? savedDemo : null;
+      const nextUid = activeDemo || 'guest';
+
+      loadedForUidRef.current = null;
+      resetWorkspaceState();
+      setAvatarFailed(false);
+      setProfileReadyUid(null);
+      setUser(null);
+      setDemoSessionId(activeDemo);
+      setAuthReady(true);
+
+      const scoped = loadUserScopedLibrary(nextUid);
+      loadedForUidRef.current = nextUid;
+      setLocalCourses(scoped.courses);
+      setLocalNotes(scoped.notes);
+      setLocalChats(scoped.chats);
+      setLocalQuizResults(scoped.quizResults);
+      setLocalTodos(scoped.todos);
+      setLocalFlashcards(scoped.flashcards);
+      setLocalAssessments(scoped.assessments);
+
+      const missingText =
+        firebaseConfigStatus.missingKeys.length > 0
+          ? `Missing ${firebaseConfigStatus.missingKeys.join(', ')}. `
+          : '';
+      setAuthError(
+        `Cloud sync is disabled because Firebase configuration is incomplete. ${missingText}Local study vault and Demo Mode are ready.`
+      );
+      return;
+    }
+
     const unsub = onAuthStateChanged(auth, (currentUser) => {
-      const savedDemo =
-        typeof window !== 'undefined'
-          ? window.localStorage.getItem('klasvault_demo_session_id')
-          : null;
+      const savedDemo = safeStorageGet('klasvault_demo_session_id');
       const activeDemo = savedDemo && savedDemo.startsWith('demo_user_') ? savedDemo : null;
       const nextUid = currentUser ? currentUser.uid : activeDemo || 'guest';
 
@@ -616,7 +660,7 @@ export default function App() {
 
   // Strict per-user Firestore listeners under users/{userId}/courses, notes, and chats
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady || !user || !db) return;
 
     const uid = user.uid;
     const coursesQuery = query(
@@ -2398,9 +2442,9 @@ export default function App() {
     : '';
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col">
       {/* Top Bar */}
-      <header className="sticky top-0 z-40 h-14 sm:h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6">
+      <header className="sticky top-0 z-40 h-14 sm:h-16 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6">
         <div className="max-w-7xl mx-auto h-full flex items-center justify-between gap-6">
           {/* Zone 1: Brand */}
           <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 font-[family-name:var(--font-display)] whitespace-nowrap shrink-0">
@@ -2904,7 +2948,7 @@ export default function App() {
       {/* Mobile Bottom Workspace Bar */}
       <nav
         aria-label="Mobile workspace tabs"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-3"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 grid grid-cols-3"
       >
         <button
           type="button"
