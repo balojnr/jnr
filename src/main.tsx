@@ -21,6 +21,14 @@ if (typeof window !== 'undefined') {
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   if (import.meta.env.PROD) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloadingForSwUpdate = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController && !reloadingForSwUpdate) {
+        reloadingForSwUpdate = true;
+        window.location.reload();
+      }
+    });
     registerSW({
       immediate: true,
       onRegisterError(error) {

@@ -1,13 +1,9 @@
 import { readFileSync } from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import type { NextFunction, Request, Response } from 'express';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import type { AuthenticatedRequest } from './security.ts';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 function resolveServerFirebaseProjectId(): string | undefined {
   const fromEnv =
@@ -18,15 +14,26 @@ function resolveServerFirebaseProjectId(): string | undefined {
   if (fromEnv && fromEnv.trim()) {
     return fromEnv.trim();
   }
-  try {
-    const configPath = path.resolve(__dirname, '..', 'firebase-applet-config.json');
-    const raw = readFileSync(configPath, 'utf8');
-    const parsed = JSON.parse(raw) as { projectId?: unknown };
-    if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
-      return parsed.projectId.trim();
+
+  const candidatePaths = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(process.cwd(), '..', 'firebase-applet-config.json'),
+  ];
+  if (typeof process.argv[1] === 'string' && process.argv[1]) {
+    candidatePaths.push(path.resolve(path.dirname(process.argv[1]), 'firebase-applet-config.json'));
+    candidatePaths.push(path.resolve(path.dirname(process.argv[1]), '..', 'firebase-applet-config.json'));
+  }
+
+  for (const configPath of candidatePaths) {
+    try {
+      const raw = readFileSync(configPath, 'utf8');
+      const parsed = JSON.parse(raw) as { projectId?: unknown };
+      if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+        return parsed.projectId.trim();
+      }
+    } catch {
+      // Try next fallback candidate path
     }
-  } catch {
-    // Ignore missing fallback config
   }
   return undefined;
 }

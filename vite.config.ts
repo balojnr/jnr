@@ -1,12 +1,145 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { transformSync as esbuildTransformSync } from 'esbuild';
 import fs from 'fs';
+import { createRequire } from 'module';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 const configDir = path.dirname(fileURLToPath(import.meta.url));
+const nodeRequire = createRequire(import.meta.url);
+
+function unwrapCssLayers(css: string): string {
+  let out = '';
+  let i = 0;
+  const len = css.length;
+
+  const skipQuotedOrComment = (start: number): number => {
+    const ch = css[start];
+    if (ch === '"' || ch === "'") {
+      let j = start + 1;
+      while (j < len) {
+        if (css[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (css[j] === ch) return j + 1;
+        j++;
+      }
+      return len;
+    }
+    if (ch === '/' && css[start + 1] === '*') {
+      const end = css.indexOf('*/', start + 2);
+      return end === -1 ? len : end + 2;
+    }
+    return start + 1;
+  };
+
+  while (i < len) {
+    if (
+      css.startsWith('@layer', i) &&
+      (i === 0 || /[\s{};]/.test(css[i - 1])) &&
+      /[\s{]/.test(css[i + 6] || '')
+    ) {
+      let j = i + 6;
+      while (j < len && css[j] !== '{' && css[j] !== ';') {
+        j = skipQuotedOrComment(j);
+      }
+      if (j >= len) {
+        out += css.slice(i);
+        break;
+      }
+      if (css[j] === ';') {
+        i = j + 1;
+        continue;
+      }
+      // Find matching closing brace for this @layer block
+      let depth = 1;
+      const bodyStart = j + 1;
+      j = bodyStart;
+      while (j < len && depth > 0) {
+        const ch = css[j];
+        if (ch === '"' || ch === "'" || (ch === '/' && css[j + 1] === '*')) {
+          j = skipQuotedOrComment(j);
+          continue;
+        }
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+        j++;
+      }
+      const bodyEnd = depth === 0 ? j - 1 : j;
+      out += unwrapCssLayers(css.slice(bodyStart, bodyEnd));
+      i = j;
+      continue;
+    }
+
+    const next = skipQuotedOrComment(i);
+    out += css.slice(i, next);
+    i = next;
+  }
+
+  return out;
+}
+
+function lowerCssForMobileBrowsers(css: string, fileName: string): string {
+  const unlayered = unwrapCssLayers(css);
+  try {
+    const lightningcss = nodeRequire('lightningcss') as {
+      transform: (opts: {
+        filename: string;
+        code: Uint8Array;
+        minify?: boolean;
+        targets?: Record<string, number>;
+      }) => { code: Uint8Array };
+    };
+    const result = lightningcss.transform({
+      filename: fileName,
+      code: Buffer.from(unlayered, 'utf8'),
+      minify: true,
+      targets: {
+        chrome: 80 << 16,
+        safari: 13 << 16,
+        firefox: 78 << 16,
+        android: 80 << 16,
+      },
+    });
+    return Buffer.from(result.code).toString('utf8');
+  } catch {
+    const result = esbuildTransformSync(unlayered, {
+      loader: 'css',
+      minify: true,
+      target: ['chrome80', 'safari13', 'firefox78'],
+    });
+    return result.code;
+  }
+}
+
+function mobileCompatCssAndHtmlPlugin(): Plugin {
+  return {
+    name: 'mobile-compat-css-and-html',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      for (const [fileName, asset] of Object.entries(bundle)) {
+        if (asset.type === 'asset' && fileName.endsWith('.css')) {
+          const source =
+            typeof asset.source === 'string'
+              ? asset.source
+              : Buffer.from(asset.source).toString('utf8');
+          asset.source = lowerCssForMobileBrowsers(source, fileName);
+        }
+      }
+    },
+    transformIndexHtml(html: string): string {
+      return html.replace(
+        /<link([^>]*?)\srel="stylesheet"([^>]*?)>/gi,
+        (match) => match.replace(/\scrossorigin(?:="[^"]*")?/gi, '')
+      );
+    },
+  };
+}
 
 function escapeHtmlAttr(value: string): string {
   return value
@@ -32,6 +165,10 @@ export default defineConfig(() => {
   return {
     base: '/',
     envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
+    build: {
+      target: 'es2020',
+      cssTarget: 'chrome80',
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -53,6 +190,7 @@ export default defineConfig(() => {
           return html.replace('</head>', `${tagsToInsert.join('\n')}\n  </head>`);
         },
       },
+      mobileCompatCssAndHtmlPlugin(),
       VitePWA({
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.json',

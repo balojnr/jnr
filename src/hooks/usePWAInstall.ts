@@ -8,9 +8,10 @@ interface BeforeInstallPromptEvent extends Event {
 function checkIsStandalone(): boolean {
   if (typeof window === 'undefined') return false;
   const nav = window.navigator as Navigator & { standalone?: boolean };
+  const hasMatchMedia = typeof window.matchMedia === 'function';
   return (
-    window.matchMedia('(display-mode: standalone)').matches ||
-    window.matchMedia('(display-mode: fullscreen)').matches ||
+    (hasMatchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+    (hasMatchMedia && window.matchMedia('(display-mode: fullscreen)').matches) ||
     nav.standalone === true
   );
 }
@@ -31,7 +32,10 @@ export function usePWAInstall() {
   const [isIos] = useState<boolean>(checkIsIosSafari);
 
   useEffect(() => {
-    const media = window.matchMedia('(display-mode: standalone)');
+    const media =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(display-mode: standalone)')
+        : null;
     const onDisplayChange = () => {
       if (checkIsStandalone()) setIsInstalled(true);
     };
@@ -44,12 +48,12 @@ export function usePWAInstall() {
       setDeferredPrompt(null);
     };
 
-    media.addEventListener?.('change', onDisplayChange);
+    media?.addEventListener?.('change', onDisplayChange);
     window.addEventListener('beforeinstallprompt', onBeforeInstall);
     window.addEventListener('appinstalled', onAppInstalled);
 
     return () => {
-      media.removeEventListener?.('change', onDisplayChange);
+      media?.removeEventListener?.('change', onDisplayChange);
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
       window.removeEventListener('appinstalled', onAppInstalled);
     };
