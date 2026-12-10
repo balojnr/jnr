@@ -1,4 +1,8 @@
 import { VAULT_LIMITS } from '../types/vault.ts';
+import {
+  normalizeExtractedText,
+  stripDuplicateHeadersAndFooters,
+} from './textNormalization.ts';
 
 export const LEGACY_PPT_ERROR =
   'Legacy .ppt format detected—please save as .pptx or PDF in PowerPoint/WPS and re-upload.';
@@ -460,7 +464,7 @@ export function parseSlideXmlContent(
   }
 
   const displayTitle = resolvedTitle || 'Untitled Slide';
-  const sectionLines = [`--- Slide ${slideNumber}: ${displayTitle} ---`];
+  const sectionLines = [`[Slide ${slideNumber}] ${displayTitle}`];
   if (bodyLines.length > 0) {
     sectionLines.push(bodyLines.join('\n'));
   } else if (!notesText && !explicitTitle) {
@@ -582,7 +586,8 @@ export async function extractPptxSlidesFromBuffer(
     slideBlocks.push(parsed.formattedBlock);
   }
 
-  const joinedSlides = slideBlocks.join('\n\n');
+  const cleanedBlocks = stripDuplicateHeadersAndFooters(slideBlocks);
+  const joinedSlides = normalizeExtractedText(cleanedBlocks.join('\n\n'));
 
   if (selectableCharCount < MIN_SELECTABLE_PPTX_CHARS) {
     const label = options?.fileName || 'presentation.pptx';

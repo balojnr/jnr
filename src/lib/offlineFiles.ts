@@ -6,9 +6,24 @@ import {
 } from '../types/vault';
 
 export const OFFLINE_IDB_NAME = 'klasvault_user_blobs_db';
-export const OFFLINE_IDB_VERSION = 2;
+export const OFFLINE_IDB_VERSION = 3;
 export const OFFLINE_FILES_STORE = 'files';
 export const OFFLINE_OUTBOX_STORE = 'pending_submissions';
+export const OFFLINE_STUDY_PACKS_STORE = 'study_packs';
+
+export function ensureOfflineStores(db: IDBDatabase): void {
+  if (!db.objectStoreNames.contains(OFFLINE_FILES_STORE)) {
+    db.createObjectStore(OFFLINE_FILES_STORE, { keyPath: 'id' });
+  }
+  if (!db.objectStoreNames.contains(OFFLINE_OUTBOX_STORE)) {
+    const outbox = db.createObjectStore(OFFLINE_OUTBOX_STORE, { keyPath: 'id' });
+    outbox.createIndex('ownerId', 'ownerId', { unique: false });
+  }
+  if (!db.objectStoreNames.contains(OFFLINE_STUDY_PACKS_STORE)) {
+    const packs = db.createObjectStore(OFFLINE_STUDY_PACKS_STORE, { keyPath: 'id' });
+    packs.createIndex('ownerId', 'ownerId', { unique: false });
+  }
+}
 
 export interface OfflineFileRecord {
   id: string;
@@ -102,14 +117,7 @@ function openOfflineDb(): Promise<IDBDatabase> {
     }
     const request = indexedDB.open(OFFLINE_IDB_NAME, OFFLINE_IDB_VERSION);
     request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(OFFLINE_FILES_STORE)) {
-        db.createObjectStore(OFFLINE_FILES_STORE, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(OFFLINE_OUTBOX_STORE)) {
-        const outbox = db.createObjectStore(OFFLINE_OUTBOX_STORE, { keyPath: 'id' });
-        outbox.createIndex('ownerId', 'ownerId', { unique: false });
-      }
+      ensureOfflineStores(request.result);
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error || new Error('Unable to open IndexedDB.'));
@@ -197,8 +205,11 @@ export async function deleteOfflineFile(userId: string, noteId: string): Promise
     try {
       const db = await openOfflineDb();
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(OFFLINE_FILES_STORE, 'readwrite');
+        const tx = db.transaction([OFFLINE_FILES_STORE, OFFLINE_STUDY_PACKS_STORE], 'readwrite');
         tx.objectStore(OFFLINE_FILES_STORE).delete(scopedId);
+        if (db.objectStoreNames.contains(OFFLINE_STUDY_PACKS_STORE)) {
+          tx.objectStore(OFFLINE_STUDY_PACKS_STORE).delete(scopedId);
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
@@ -415,15 +426,19 @@ function cachedStudyPacksStorageKey(userId: string): string {
   return `klasvault_${getSafeOwner(userId)}_study_packs`;
 }
 
+interface IndexedDbStudyPackRecord extends CachedStudyPack {
+  id: string;
+  ownerId: string;
+}
+
 export function saveCachedStudyPack(
   userId: string,
   noteId: string,
   pack: Omit<CachedStudyPack, 'noteId' | 'cachedAtMs'>
 ): void {
   if (!noteId) return;
-  const key = cachedStudyPacksStorageKey(userId);
-  const current = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
-  current[noteId] = {
+  const cachedAtMs = Date.now();
+  const entry: CachedStudyPack = {
     noteId,
     title: pack.title,
     courseCode: pack.courseCode,
@@ -431,8 +446,12 @@ export function saveCachedStudyPack(
     topics: Array.isArray(pack.topics) ? pack.topics : [],
     flashcards: Array.isArray(pack.flashcards) ? pack.flashcards : [],
     quiz: pack.quiz || { questions: [] },
-    cachedAtMs: Date.now(),
+    cachedAtMs,
   };
+
+  const key = cachedStudyPacksStorageKey(userId);
+  const current = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
+  current[noteId] = entry;
   writeLocalJsonMap(key, current, memoryStudyPackFallback);
 
   if (pack.quiz?.questions?.length) {
@@ -441,12 +460,94 @@ export function saveCachedStudyPack(
     quizzes[noteId] = {
       ...pack.quiz,
       noteId,
-      cachedAtMs: Date.now(),
+      cachedAtMs,
     };
     writeLocalJsonMap(qKey, quizzes, memoryQuizFallback);
   }
 
+  if (typeof indexedDB !== 'undefined') {
+    const safeOwner = getSafeOwner(userId);
+    const idbRecord: IndexedDbStudyPackRecord = {
+      ...entry,
+      id: buildOfflineBlobKey(safeOwner, noteId),
+      ownerId: safeOwner,
+    };
+    void openOfflineDb()
+      .then((db) =>
+        new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(OFFLINE_STUDY_PACKS_STORE, 'readwrite');
+          tx.objectStore(OFFLINE_STUDY_PACKS_STORE).put(idbRecord);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        }).finally(() => db.close())
+      )
+      .catch(() => {
+        // Fallback already stored in localStorage / memory cache
+      });
+  }
+
   notifyOfflineCacheChange(userId);
+}
+
+export async function hydrateOfflineStudyPacks(userId: string): Promise<string[]> {
+  if (!userId || typeof indexedDB === 'undefined') {
+    return listCachedStudyPackNoteIds(userId);
+  }
+  const safeOwner = getSafeOwner(userId);
+  try {
+    const db = await openOfflineDb();
+    const rows = await new Promise<IndexedDbStudyPackRecord[]>((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_STUDY_PACKS_STORE, 'readonly');
+      const store = tx.objectStore(OFFLINE_STUDY_PACKS_STORE);
+      const idx = store.index('ownerId');
+      const req = idx.getAll(safeOwner);
+      req.onsuccess = () => resolve((req.result as IndexedDbStudyPackRecord[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+
+    if (rows.length > 0) {
+      const key = cachedStudyPacksStorageKey(userId);
+      const current = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
+      const qKey = cachedQuizzesStorageKey(userId);
+      const quizzes = readLocalJsonMap<CachedQuizEntry>(qKey, memoryQuizFallback);
+      let changed = false;
+
+      for (const row of rows) {
+        if (!row.noteId) continue;
+        const existing = current[row.noteId];
+        if (!existing || (row.cachedAtMs || 0) >= (existing.cachedAtMs || 0)) {
+          current[row.noteId] = {
+            noteId: row.noteId,
+            title: row.title,
+            courseCode: row.courseCode,
+            examBreakdown: row.examBreakdown || '',
+            topics: Array.isArray(row.topics) ? row.topics : [],
+            flashcards: Array.isArray(row.flashcards) ? row.flashcards : [],
+            quiz: row.quiz || { questions: [] },
+            cachedAtMs: row.cachedAtMs || Date.now(),
+          };
+          changed = true;
+        }
+        if (row.quiz?.questions?.length && !quizzes[row.noteId]) {
+          quizzes[row.noteId] = {
+            ...row.quiz,
+            noteId: row.noteId,
+            cachedAtMs: row.cachedAtMs || Date.now(),
+          };
+        }
+      }
+
+      if (changed) {
+        writeLocalJsonMap(key, current, memoryStudyPackFallback);
+        writeLocalJsonMap(qKey, quizzes, memoryQuizFallback);
+      }
+    }
+  } catch {
+    // Keep existing localStorage/memory entries
+  }
+
+  return listCachedStudyPackNoteIds(userId);
 }
 
 export function getCachedStudyPack(userId: string, noteId: string): CachedStudyPack | null {

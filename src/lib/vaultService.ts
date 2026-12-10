@@ -286,7 +286,7 @@ export async function markCloudNoteMastered(
 export async function saveCloudQuizAttempt(
   ownerId: string,
   attempt: QuizResultRecord
-): Promise<void> {
+): Promise<boolean> {
   const safeUid = sanitizeId(ownerId);
   const safeAttemptId = sanitizeId(attempt.id);
   const path = `users/${safeUid}/attempts/${safeAttemptId}`;
@@ -300,7 +300,7 @@ export async function saveCloudQuizAttempt(
       existingSnap = null;
     }
     if (existingSnap?.exists()) {
-      return;
+      return false;
     }
 
     const total = Math.max(1, Math.min(20, Math.round(attempt.total || 1)));
@@ -326,6 +326,7 @@ export async function saveCloudQuizAttempt(
       completedAtMs: Math.max(0, Math.round(attempt.completedAtMs || Date.now())),
       createdAt: serverTimestamp(),
     });
+    return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -1135,7 +1136,10 @@ export async function syncQuizAttemptSubmission(
   };
 
   if (isCloudConnected) {
-    await saveCloudQuizAttempt(ownerId, record);
+    const createdAttempt = await saveCloudQuizAttempt(ownerId, record);
+    if (createdAttempt) {
+      await incrementUserQuizCount(ownerId);
+    }
     if (passed) {
       await markCloudNoteMastered(ownerId, pending.noteId, finalScore, finalTotal).catch(() => {
         // Non-fatal if the source note was deleted before the offline quiz flushed

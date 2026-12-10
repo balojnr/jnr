@@ -9,6 +9,11 @@ import {
   LEGACY_PPT_ERROR,
   PPTX_MIME_TYPE,
 } from './pptxParser';
+import {
+  capCleanTextForAiPayload,
+  normalizeExtractedText,
+  stripDuplicateHeadersAndFooters,
+} from './textNormalization';
 
 let pdfWorkerConfigured = false;
 async function loadPdfJs() {
@@ -59,6 +64,7 @@ export interface ProcessedUploadFile {
   file: File;
   mimeType: string;
   contentText?: string;
+  aiPayloadText?: string;
   base64Data?: string;
   kind: 'text' | 'pdf' | 'docx' | 'pptx' | 'image';
   compressedBytes?: number;
@@ -70,7 +76,9 @@ const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'log'])
 const MAX_IMAGE_WIDTH = 1600;
 const INITIAL_JPEG_QUALITY = 0.75;
 const TARGET_IMAGE_BYTES = 500 * 1024;
-const MAX_EXTRACTED_CHARS = 60_000;
+const MAX_EXTRACTED_CHARS = VAULT_LIMITS.CONTENT_TEXT_MAX;
+const AI_PAYLOAD_MAX_BYTES = 50_000;
+const MIN_SELECTABLE_TEXT_CHARS = 20;
 
 function checkAborted(signal?: AbortSignal) {
   if (signal?.aborted) {
@@ -267,7 +275,7 @@ export async function compressImageFile(
   };
 }
 
-async function extractPdfTextFromBuffer(
+export async function extractPdfTextFromBuffer(
   buffer: ArrayBuffer,
   signal?: AbortSignal
 ): Promise<string> {
@@ -286,28 +294,27 @@ async function extractPdfTextFromBuffer(
 
   try {
     const pdf = await loadingTask.promise;
-    const maxPages = Math.min(pdf.numPages, 150);
-    const chunks: string[] = [];
-    let totalLen = 0;
+    const maxPages = Math.min(pdf.numPages, 200);
+    const pageBlocks: string[] = [];
 
     for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
       checkAborted(signal);
       const page = await pdf.getPage(pageNum);
       const textContent = await page.getTextContent();
-      const pageText = textContent.items
-        .map((item) => ('str' in item ? String(item.str) : ''))
-        .join(' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+      const pageText = normalizeExtractedText(
+        textContent.items
+          .map((item) => ('str' in item ? String(item.str) : ''))
+          .join(' ')
+      );
       if (pageText) {
-        const block = `[Page ${pageNum}]\n${pageText}`;
-        chunks.push(block);
-        totalLen += block.length + 2;
-        if (totalLen >= MAX_EXTRACTED_CHARS) break;
+        pageBlocks.push(`[Page ${pageNum}]\n${pageText}`);
       }
     }
 
-    return chunks.join('\n\n').slice(0, MAX_EXTRACTED_CHARS).trim();
+    const cleanedPages = stripDuplicateHeadersAndFooters(pageBlocks);
+    return normalizeExtractedText(cleanedPages.join('\n\n'))
+      .slice(0, MAX_EXTRACTED_CHARS)
+      .trim();
   } finally {
     signal?.removeEventListener('abort', onAbort);
     try {
@@ -318,10 +325,37 @@ async function extractPdfTextFromBuffer(
   }
 }
 
-async function extractDocxTextFromBuffer(
+export async function extractDocxTextFromBuffer(
   buffer: ArrayBuffer,
   signal?: AbortSignal
 ): Promise<string> {
+  checkAborted(signal);
+
+  try {
+    const mammothMod = await import('mammoth');
+    checkAborted(signal);
+    const mammothApi = ((mammothMod as { default?: unknown }).default ?? mammothMod) as {
+      extractRawText?: (
+        input: { arrayBuffer: ArrayBuffer } | { buffer: unknown }
+      ) => Promise<{ value?: string }>;
+    };
+
+    if (typeof mammothApi?.extractRawText === 'function') {
+      const input =
+        typeof window === 'undefined' && typeof Buffer !== 'undefined'
+          ? { buffer: Buffer.from(buffer) }
+          : { arrayBuffer: buffer };
+      const result = await mammothApi.extractRawText(input);
+      const normalized = normalizeExtractedText(result?.value || '');
+      if (normalized.length > 0) {
+        return normalized.slice(0, MAX_EXTRACTED_CHARS).trim();
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    // Fallback to direct OOXML XML extraction if mammoth fails
+  }
+
   checkAborted(signal);
   const { default: JSZip } = await import('jszip');
   checkAborted(signal);
@@ -332,6 +366,12 @@ async function extractDocxTextFromBuffer(
   const xmlString = await docEntry.async('string');
   checkAborted(signal);
 
+  if (typeof DOMParser === 'undefined') {
+    return normalizeExtractedText(xmlString.replace(/<[^>]+>/g, ' '))
+      .slice(0, MAX_EXTRACTED_CHARS)
+      .trim();
+  }
+
   const parser = new DOMParser();
   const xmlDoc = parser.parseFromString(xmlString, 'application/xml');
   const paragraphs = Array.from(xmlDoc.getElementsByTagName('w:p'));
@@ -340,7 +380,9 @@ async function extractDocxTextFromBuffer(
     const allTexts = Array.from(xmlDoc.getElementsByTagName('w:t')).map(
       (n) => n.textContent || ''
     );
-    return allTexts.join(' ').replace(/\s+/g, ' ').trim().slice(0, MAX_EXTRACTED_CHARS);
+    return normalizeExtractedText(allTexts.join(' '))
+      .slice(0, MAX_EXTRACTED_CHARS)
+      .trim();
   }
 
   const lines: string[] = [];
@@ -349,7 +391,9 @@ async function extractDocxTextFromBuffer(
     const line = textNodes.map((t) => t.textContent || '').join('').trim();
     if (line) lines.push(line);
   }
-  return lines.join('\n\n').slice(0, MAX_EXTRACTED_CHARS).trim();
+  return normalizeExtractedText(lines.join('\n\n'))
+    .slice(0, MAX_EXTRACTED_CHARS)
+    .trim();
 }
 
 export async function processFileForUpload(
@@ -382,9 +426,10 @@ export async function processFileForUpload(
   if (isPptxFile(file)) {
     options?.onMilestone?.(10, `Reading ${file.name}...`);
     const buffer = await readWithFileReader<ArrayBuffer>(file, 'arrayBuffer', signal);
-    options?.onMilestone?.(20, `Inspecting PowerPoint slides...`);
+    options?.onMilestone?.(20, `Extracting PowerPoint slides in browser...`);
+    let parsedPptx: Awaited<ReturnType<typeof extractPptxSlidesFromBuffer>>;
     try {
-      const parsedPptx = await extractPptxSlidesFromBuffer(buffer, {
+      parsedPptx = await extractPptxSlidesFromBuffer(buffer, {
         fileName: file.name,
         signal,
         onProgress: (slideCount) => {
@@ -396,44 +441,57 @@ export async function processFileForUpload(
           }
         },
       });
-      options?.onMilestone?.(
-        40,
-        parsedPptx.slideCount > 0
-          ? `Prepared ${parsedPptx.slideCount} ${parsedPptx.slideCount === 1 ? 'slide' : 'slides'} from ${file.name}...`
-          : `Prepared ${file.name}...`
-      );
-      return {
-        file,
-        mimeType: resolvedMime === 'application/octet-stream' ? PPTX_MIME_TYPE : resolvedMime,
-        contentText: parsedPptx.contentText,
-        kind: 'pptx',
-        slideCount: parsedPptx.slideCount > 0 ? parsedPptx.slideCount : undefined,
-        warning: parsedPptx.warning,
-      };
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      options?.onMilestone?.(40, `Prepared ${file.name}...`);
-      return {
-        file,
-        mimeType: resolvedMime === 'application/octet-stream' ? PPTX_MIME_TYPE : resolvedMime,
-        contentText: `PowerPoint presentation "${file.name}" saved in your Private Vault. ${IMAGE_HEAVY_PPTX_WARNING}`,
-        kind: 'pptx',
-        warning: IMAGE_HEAVY_PPTX_WARNING,
-      };
+      throw new Error(
+        `Could not read "${file.name}". Make sure it is an unencrypted text-based PDF, DOCX, or PPTX handout.`
+      );
     }
+
+    if (parsedPptx.selectableCharCount < MIN_SELECTABLE_TEXT_CHARS) {
+      throw new Error(
+        `No selectable text was found in "${file.name}" (slides appear to be scanned images). Please upload a text-based PDF, DOCX, or PPTX handout.`
+      );
+    }
+
+    const cleanContent = normalizeExtractedText(parsedPptx.contentText).slice(
+      0,
+      MAX_EXTRACTED_CHARS
+    );
+    const aiPayloadText = capCleanTextForAiPayload(cleanContent, AI_PAYLOAD_MAX_BYTES);
+
+    options?.onMilestone?.(
+      40,
+      parsedPptx.slideCount > 0
+        ? `Prepared ${parsedPptx.slideCount} ${parsedPptx.slideCount === 1 ? 'slide' : 'slides'} from ${file.name}...`
+        : `Prepared ${file.name}...`
+    );
+    return {
+      file,
+      mimeType: resolvedMime === 'application/octet-stream' ? PPTX_MIME_TYPE : resolvedMime,
+      contentText: cleanContent,
+      aiPayloadText,
+      kind: 'pptx',
+      slideCount: parsedPptx.slideCount > 0 ? parsedPptx.slideCount : undefined,
+      warning: parsedPptx.warning,
+    };
   }
 
   if (isPlainTextFile(file)) {
     options?.onMilestone?.(10, `Reading ${file.name}...`);
-    const text = await readWithFileReader<string>(file, 'text', signal);
+    const text = normalizeExtractedText(
+      await readWithFileReader<string>(file, 'text', signal)
+    );
     if (!text.trim()) {
       throw new Error(`"${file.name}" contains no readable text.`);
     }
+    const cleanContent = text.slice(0, MAX_EXTRACTED_CHARS);
     options?.onMilestone?.(40, `Extracted text from ${file.name}...`);
     return {
       file,
       mimeType: resolvedMime,
-      contentText: text.slice(0, MAX_EXTRACTED_CHARS),
+      contentText: cleanContent,
+      aiPayloadText: capCleanTextForAiPayload(cleanContent, AI_PAYLOAD_MAX_BYTES),
       kind: 'text',
     };
   }
@@ -462,34 +520,24 @@ export async function processFileForUpload(
       extracted = await extractPdfTextFromBuffer(buffer, signal);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      extracted = '';
+      throw new Error(
+        `Could not extract text from "${file.name}". Make sure the PDF is not password-protected or corrupted, or upload a text-based PDF, DOCX, or PPTX.`
+      );
     }
     options?.onMilestone?.(40, `Prepared ${file.name}...`);
 
-    if (extracted.length >= 20) {
-      return {
-        file,
-        mimeType: 'application/pdf',
-        contentText: extracted,
-        kind: 'pdf',
-      };
-    }
-
-    // Scanned / image-only PDF fallback: keep base64 payload comfortably under Vercel's 4.5 MB limit
-    if (file.size <= 2.2 * 1024 * 1024) {
-      const base64Data = await blobToBase64String(file, signal);
-      return {
-        file,
-        mimeType: 'application/pdf',
-        base64Data,
-        kind: 'pdf',
-      };
+    const readableChars = extracted.replace(/\[Page\s+\d+\]/g, '').trim().length;
+    if (readableChars < MIN_SELECTABLE_TEXT_CHARS) {
+      throw new Error(
+        `No selectable text was found in "${file.name}" (this PDF appears to be scanned images). Please upload a text-based PDF, DOCX, or PPTX lecture handout.`
+      );
     }
 
     return {
       file,
       mimeType: 'application/pdf',
-      contentText: `PDF file "${file.name}" (${(file.size / (1024 * 1024)).toFixed(2)} MB) saved. No embedded text layer was detected (the pages appear to be scanned images).`,
+      contentText: extracted,
+      aiPayloadText: capCleanTextForAiPayload(extracted, AI_PAYLOAD_MAX_BYTES),
       kind: 'pdf',
     };
   }
@@ -497,7 +545,7 @@ export async function processFileForUpload(
   if (isDocxFile(file)) {
     options?.onMilestone?.(10, `Reading ${file.name}...`);
     const buffer = await readWithFileReader<ArrayBuffer>(file, 'arrayBuffer', signal);
-    options?.onMilestone?.(25, `Extracting Word document text...`);
+    options?.onMilestone?.(25, `Extracting Word document text in browser...`);
     let extracted = '';
     try {
       extracted = await extractDocxTextFromBuffer(buffer, signal);
@@ -506,17 +554,23 @@ export async function processFileForUpload(
       extracted = '';
     }
     options?.onMilestone?.(40, `Prepared ${file.name}...`);
+
+    if (extracted.trim().length < MIN_SELECTABLE_TEXT_CHARS) {
+      throw new Error(
+        `No selectable text was found in "${file.name}". Please upload a text-based PDF, DOCX, or PPTX lecture handout.`
+      );
+    }
+
     return {
       file,
       mimeType: resolvedMime,
-      contentText:
-        extracted ||
-        `Word document "${file.name}" saved. No plain XML text could be extracted automatically.`,
+      contentText: extracted,
+      aiPayloadText: capCleanTextForAiPayload(extracted, AI_PAYLOAD_MAX_BYTES),
       kind: 'docx',
     };
   }
 
   throw new Error(
-    `Unsupported file "${file.name}". Please upload PDF, DOCX, PPTX, TXT, MD, CSV, PNG, JPG, or WEBP.`
+    `Unsupported file "${file.name}". Please upload a text-based PDF, DOCX, PPTX, TXT, MD, CSV, or whiteboard photo.`
   );
 }

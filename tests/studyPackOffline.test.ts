@@ -9,6 +9,7 @@ import {
   deleteOfflineFile,
   getCachedQuiz,
   getCachedStudyPack,
+  hydrateOfflineStudyPacks,
   listCachedStudyPackNoteIds,
   saveCachedStudyPack,
 } from '../src/lib/offlineFiles.ts';
@@ -57,7 +58,8 @@ test('saveCachedStudyPack stores breakdown, flashcards, quiz, and cleans up per 
           question: 'Which structure uses LIFO?',
           options: ['Stack', 'Queue', 'Heap', 'Graph'],
           correctIndex: 0,
-          explanation: 'Stacks pop the most recently pushed item first.',
+          sourceRef: 'Slide 4',
+          explanation: 'Stacks pop the most recently pushed item first; Queue is FIFO, Heap orders by priority, and Graph models edges.',
         },
       ],
     },
@@ -68,15 +70,20 @@ test('saveCachedStudyPack stores breakdown, flashcards, quiz, and cleans up per 
   assert.equal(loadedA.title, 'Data Structures Week 1');
   assert.equal(loadedA.flashcards.length, 1);
   assert.equal(loadedA.quiz.questions.length, 1);
+  assert.equal(loadedA.quiz.questions[0].sourceRef, 'Slide 4');
 
   assert.deepEqual(listCachedStudyPackNoteIds(uidA), [noteId]);
   assert.deepEqual(listCachedStudyPackNoteIds(uidB), []);
   assert.equal(getCachedStudyPack(uidB, noteId), null);
 
+  const hydratedIds = await hydrateOfflineStudyPacks(uidA);
+  assert.deepEqual(hydratedIds, [noteId]);
+
   // Also mirrors quiz into cached quizzes store
   const mirroredQuiz = getCachedQuiz(uidA, noteId);
   assert.ok(mirroredQuiz);
   assert.equal(mirroredQuiz.quizToken, 'signed_tok_abc');
+  assert.equal(mirroredQuiz.questions[0].sourceRef, 'Slide 4');
 
   await deleteOfflineFile(uidA, noteId);
   assert.equal(getCachedStudyPack(uidA, noteId), null);

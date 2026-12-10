@@ -19,7 +19,7 @@ export const VAULT_LIMITS = {
   FLASHCARD_FRONT_MAX: 1000,
   FLASHCARD_BACK_MAX: 4000,
   ASSESSMENT_TITLE_MAX: 120,
-  MAX_FILE_BYTES: 10 * 1024 * 1024, // 10 MB per file
+  MAX_FILE_BYTES: 20 * 1024 * 1024, // 20 MB per local handout
 } as const;
 
 export type ContentVisibility = 'private' | 'study_group';
@@ -193,6 +193,7 @@ export interface QuizQuestion {
   question: string;
   options: string[];
   correctIndex: number;
+  sourceRef?: string;
   explanation: string;
 }
 
@@ -460,8 +461,11 @@ export function extractSlideCountFromNote(
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
 
-  // Otherwise derive from the highest/total "--- Slide N: ... ---" headers
-  const slideHeaders = Array.from(text.matchAll(/^---\s+Slide\s+(\d+):/gm));
+  // Match both modern "[Slide N]" and legacy "--- Slide N: ... ---" headers
+  const slideHeaders = [
+    ...Array.from(text.matchAll(/^\[Slide\s+(\d+)\]/gm)),
+    ...Array.from(text.matchAll(/^---\s+Slide\s+(\d+):/gm)),
+  ];
   if (slideHeaders.length === 0) return null;
   let maxSlideNum = 0;
   for (const m of slideHeaders) {

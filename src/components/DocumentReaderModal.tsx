@@ -33,6 +33,7 @@ import {
   generateStudyPackViaApi,
   resolveNoteBlob,
 } from '../lib/vaultService';
+import { capCleanTextForAiPayload } from '../lib/textNormalization';
 import {
   composeNoteContentWithBreakdown,
   computeNextSm2Schedule,
@@ -40,7 +41,6 @@ import {
   formatBytes,
   formatDateMs,
   getNoteFileTypeBadge,
-  isPptxNote,
   normalizeCourseCode,
   splitNoteBreakdownAndText,
   VAULT_LIMITS,
@@ -285,26 +285,31 @@ export function DocumentReaderModal({
       let base64Data: string | undefined;
       const { handoutText } = splitNoteBreakdownAndText(targetNote.contentText || '');
       const text = (handoutText || targetNote.contentText || '').trim();
-      const isPptx = isPptxNote(targetNote);
+      const isImage = targetNote.mimeType.startsWith('image/');
       const isPlaceholderText =
-        !isPptx &&
-        (text.length < 20 ||
-          text.startsWith('Original file "') ||
-          text.startsWith('PDF file "') ||
-          text.startsWith('Word document "') ||
-          text.startsWith('Word document saved in your private Vault'));
-      if (isPlaceholderText) {
+        text.length < 20 ||
+        text.startsWith('Original file "') ||
+        text.startsWith('PDF file "') ||
+        text.startsWith('Word document "') ||
+        text.startsWith('Word document saved in your private Vault');
+
+      if (isImage && isPlaceholderText) {
         const blob = await resolveNoteBlob(storageUserId, isCloudConnected, targetNote);
         if (blob && blob.size <= 3 * 1024 * 1024) {
           base64Data = await readBlobAsBase64(blob);
         }
       }
+
+      const cappedText = !isPlaceholderText
+        ? capCleanTextForAiPayload(text, 50_000)
+        : text;
+
       return {
         title: targetNote.title,
         courseCode: targetNote.courseCode,
         fileName: targetNote.fileName,
         mimeType: targetNote.mimeType,
-        contentText: handoutText || targetNote.contentText,
+        contentText: cappedText,
         base64Data,
       };
     },
@@ -758,7 +763,7 @@ export function DocumentReaderModal({
                   <span aria-hidden="true">·</span>
                   <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>Offline Ready</span>
+                    <span>Saved Offline</span>
                   </span>
                 </>
               )}
@@ -880,7 +885,7 @@ export function DocumentReaderModal({
               <button
                 type="button"
                 onClick={() => setSaveError(null)}
-                className="min-h-[36px] px-2 underline shrink-0 cursor-pointer"
+                className="min-h-[44px] px-3 underline shrink-0 cursor-pointer"
               >
                 Dismiss
               </button>
@@ -1110,7 +1115,7 @@ export function DocumentReaderModal({
                   <button
                     type="button"
                     onClick={() => setCardError(null)}
-                    className="min-h-[36px] px-2 underline shrink-0 cursor-pointer"
+                    className="min-h-[44px] px-3 underline shrink-0 cursor-pointer"
                   >
                     Dismiss
                   </button>
@@ -1196,7 +1201,7 @@ export function DocumentReaderModal({
                     </h3>
                     <p className="text-sm text-slate-500 dark:text-slate-400">
                       {isOnline
-                        ? 'Generate an instant exam breakdown, 5 flashcards, and 5-question quiz in one tap.'
+                        ? 'Generate an instant exam breakdown, 8–12 flashcards, and a 5-question quiz in one tap.'
                         : 'You are offline. Reconnect once to generate flashcards for this handout.'}
                     </p>
                   </div>
@@ -1255,7 +1260,7 @@ export function DocumentReaderModal({
                             disabled={deletingCardId === activeCardEntry.card.id}
                             onClick={() => void handleDeleteCard(activeCardEntry.card)}
                             aria-label="Delete flashcard"
-                            className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1564,13 +1569,20 @@ export function DocumentReaderModal({
 
                     {selectedOption !== undefined && (
                       <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-4">
-                        <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                          <span className="font-semibold text-slate-900 dark:text-slate-100 block mb-1">
-                            {selectedOption === activeQuestion.correctIndex
-                              ? 'Correct Answer'
-                              : 'Explanation'}
-                          </span>
-                          {activeQuestion.explanation}
+                        <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 leading-relaxed space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              {selectedOption === activeQuestion.correctIndex
+                                ? 'Correct Answer'
+                                : 'Explanation'}
+                            </span>
+                            {activeQuestion.sourceRef && (
+                              <span className="font-mono text-[11px] text-blue-600 dark:text-blue-400">
+                                Ref: {activeQuestion.sourceRef}
+                              </span>
+                            )}
+                          </div>
+                          <p>{activeQuestion.explanation}</p>
                         </div>
 
                         <div className="flex justify-end">

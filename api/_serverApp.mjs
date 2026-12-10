@@ -772,9 +772,105 @@ var VAULT_LIMITS = {
   FLASHCARD_FRONT_MAX: 1e3,
   FLASHCARD_BACK_MAX: 4e3,
   ASSESSMENT_TITLE_MAX: 120,
-  MAX_FILE_BYTES: 10 * 1024 * 1024
-  // 10 MB per file
+  MAX_FILE_BYTES: 20 * 1024 * 1024
+  // 20 MB per local handout
 };
+
+// src/lib/textNormalization.ts
+function normalizeExtractedText(raw) {
+  if (!raw) return "";
+  let text = raw.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ");
+  text = text.replace(/([a-zA-Z]{2,})-\n([a-z]{2,})/g, "$1$2");
+  const cleanedLines = text.split("\n").map((line) => {
+    const normalizedTrailing = line.replace(/[\t\u00A0]+/g, " ").trimEnd();
+    if (!normalizedTrailing.trim()) return "";
+    const bulletMatch = normalizedTrailing.match(/^([ ]{2,4})([-*•]\s+.*)$/);
+    if (bulletMatch) {
+      return `${bulletMatch[1]}${bulletMatch[2].replace(/[ ]{2,}/g, " ").trim()}`;
+    }
+    return normalizedTrailing.replace(/[ ]{2,}/g, " ").trim();
+  });
+  const out = [];
+  let consecutiveBlank = 0;
+  for (const line of cleanedLines) {
+    if (!line) {
+      consecutiveBlank++;
+      if (consecutiveBlank <= 1 && out.length > 0) {
+        out.push("");
+      }
+      continue;
+    }
+    consecutiveBlank = 0;
+    out.push(line);
+  }
+  return out.join("\n").trim();
+}
+var SECTION_MARKER_REGEX = /^\[(?:Page|Slide)\s+\d+(?:[^\]]*)\]/i;
+var PAGE_NUMBER_LINE_REGEX = /^(?:page|slide)?\s*\d+(?:\s*(?:\/|of)\s*\d+)?$/i;
+function normalizeHeaderFooterKey(line) {
+  return line.toLowerCase().replace(/\b\d+\b/g, "#").replace(/\s+/g, " ").trim();
+}
+function stripDuplicateHeadersAndFooters(pagesOrSlides) {
+  if (!Array.isArray(pagesOrSlides) || pagesOrSlides.length < 3) {
+    return pagesOrSlides.map((block) => normalizeExtractedText(block));
+  }
+  const parsedBlocks = pagesOrSlides.map((block) => {
+    const lines = normalizeExtractedText(block).split("\n").map((l) => l.trimEnd()).filter((l, idx, arr) => l.trim().length > 0 || idx > 0 && idx < arr.length - 1);
+    return lines;
+  });
+  const edgeFreq = /* @__PURE__ */ new Map();
+  for (const lines of parsedBlocks) {
+    const nonEmptyIndices = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].length > 0) nonEmptyIndices.push(i);
+    }
+    if (nonEmptyIndices.length === 0) continue;
+    const firstNonMarkerIdx = nonEmptyIndices.find(
+      (idx) => !SECTION_MARKER_REGEX.test(lines[idx])
+    );
+    const lastNonMarkerIdx = [...nonEmptyIndices].reverse().find((idx) => !SECTION_MARKER_REGEX.test(lines[idx]));
+    const candidates = /* @__PURE__ */ new Set();
+    if (firstNonMarkerIdx !== void 0) {
+      const candidate = lines[firstNonMarkerIdx];
+      if (candidate.length >= 2 && candidate.length <= 120) {
+        candidates.add(normalizeHeaderFooterKey(candidate));
+      }
+    }
+    if (lastNonMarkerIdx !== void 0 && lastNonMarkerIdx !== firstNonMarkerIdx) {
+      const candidate = lines[lastNonMarkerIdx];
+      if (candidate.length >= 2 && candidate.length <= 120) {
+        candidates.add(normalizeHeaderFooterKey(candidate));
+      }
+    }
+    for (const key of candidates) {
+      edgeFreq.set(key, (edgeFreq.get(key) || 0) + 1);
+    }
+  }
+  const minRepeatCount = Math.max(2, Math.ceil(parsedBlocks.length * 0.4));
+  return parsedBlocks.map((lines) => {
+    const nonEmptyIndices = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].length > 0) nonEmptyIndices.push(i);
+    }
+    if (nonEmptyIndices.length === 0) return "";
+    const firstNonMarkerIdx = nonEmptyIndices.find(
+      (idx) => !SECTION_MARKER_REGEX.test(lines[idx])
+    );
+    const lastNonMarkerIdx = [...nonEmptyIndices].reverse().find((idx) => !SECTION_MARKER_REGEX.test(lines[idx]));
+    const dropIndices = /* @__PURE__ */ new Set();
+    for (const edgeIdx of [firstNonMarkerIdx, lastNonMarkerIdx]) {
+      if (edgeIdx === void 0) continue;
+      const rawLine = lines[edgeIdx];
+      if (!rawLine || SECTION_MARKER_REGEX.test(rawLine)) continue;
+      const key = normalizeHeaderFooterKey(rawLine);
+      const freq = edgeFreq.get(key) || 0;
+      if (PAGE_NUMBER_LINE_REGEX.test(rawLine) || freq >= minRepeatCount && rawLine.length <= 120) {
+        dropIndices.add(edgeIdx);
+      }
+    }
+    return lines.filter((_, idx) => !dropIndices.has(idx)).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  }).filter(Boolean);
+}
 
 // src/lib/pptxParser.ts
 var IMAGE_HEAVY_PPTX_WARNING = "This PowerPoint contains mostly scanned images\u2014export as PDF or add text notes for best AI quiz results";
@@ -1119,7 +1215,7 @@ function parseSlideXmlContent(slideXml, slideNumber, notesXml) {
     }
   }
   const displayTitle = resolvedTitle || "Untitled Slide";
-  const sectionLines = [`--- Slide ${slideNumber}: ${displayTitle} ---`];
+  const sectionLines = [`[Slide ${slideNumber}] ${displayTitle}`];
   if (bodyLines.length > 0) {
     sectionLines.push(bodyLines.join("\n"));
   } else if (!notesText && !explicitTitle) {
@@ -1215,7 +1311,8 @@ async function extractPptxSlidesFromBuffer(buffer, options) {
     selectableCharCount += parsed.selectableChars;
     slideBlocks.push(parsed.formattedBlock);
   }
-  const joinedSlides = slideBlocks.join("\n\n");
+  const cleanedBlocks = stripDuplicateHeadersAndFooters(slideBlocks);
+  const joinedSlides = normalizeExtractedText(cleanedBlocks.join("\n\n"));
   if (selectableCharCount < MIN_SELECTABLE_PPTX_CHARS) {
     const label = options?.fileName || "presentation.pptx";
     const header = `PowerPoint presentation "${label}" (${slideCount} ${slideCount === 1 ? "slide" : "slides"}) saved in your Private Vault.
@@ -2094,13 +2191,20 @@ function createApiApp() {
       const safeInlineMime = mimeType === "application/octet-stream" ? "application/pdf" : mimeType;
       const instructions = [
         `Analyze the university lecture handout "${fileName}" (Course: ${courseCode}).`,
-        "Return clean JSON with:",
+        "Notice the handout may include page or slide markers like [Page N] or [Slide N]. Cite exact page or slide numbers wherever present.",
+        "Return clean JSON matching these strict university exam standards:",
         "- title: Concise lecture handout title (<= 140 chars).",
-        "- topics: 3 to 4 concise exam topic tags (no # prefix, each <= 32 chars).",
-        '- examBreakdown: High-yield exam study guide in Markdown (sections: "## Exam Breakdown", "### Core Concepts", "### Formulas & Rules", "### Likely Exam Traps"). Keep it punchy, scannable, and faithful to the handout (plain Unicode math notation, no raw $ LaTeX).',
-        resolvedText ? "" : "- transcribedText: Cleanly formatted readable transcription of the key lecture content from the uploaded document/image (up to 25,000 chars).",
-        "- flashcards: Exactly 5 crisp Q&A flashcards (front = concise exam question/prompt, back = clear direct answer with formula/rule if relevant).",
-        "- questions: Exactly 5 rigorous university exam MCQs grounded in this handout. Each has id, question, options (array of exactly 4 distinct strings), correctIndex (integer 0-3), and concise 1-2 line explanation."
+        "- topics: 3 to 5 concise exam topic tags (no # prefix, each <= 32 chars).",
+        '- examBreakdown: High-signal university exam study guide in Markdown using EXACTLY these three sections: "## Core Concepts", "## Key Formulas & Definitions", and "## Common Exam Traps". Cite exact [Page N] or [Slide N] markers next to claims, formulas, and traps. Use clean Unicode math notation (\xD7, \xF7, \u2212, \xB2, \u221A, \u2265, \u2264) and never output raw $ LaTeX.',
+        resolvedText ? "" : "- transcribedText: Cleanly formatted readable transcription of the key lecture content from the uploaded whiteboard/image (up to 25,000 chars).",
+        '- flashcards: Generate between 8 and 12 concise active-recall flashcards (aim for 10). Focus on conceptual "why/how" mechanisms, edge cases, boundary conditions, and formula applications\u2014avoid trivial vocabulary unless critical for exams.',
+        "- questions: Exactly 5 university exam-difficulty MCQs mixing conceptual application, scenario analysis, and quantitative/problem-solving questions where applicable. Every question MUST include:",
+        '  * id: short identifier (e.g., "q1")',
+        "  * question: clear, unambiguous university exam stem",
+        "  * options: array of exactly 4 plausible, distinct choices (strong distractors based on common student misconceptions)",
+        "  * correctIndex: integer 0-3",
+        '  * sourceRef: exact handout citation such as "Slide 14", "Page 3", or section title',
+        "  * explanation: clear 2-4 sentence explanation detailing BOTH why the correct answer is right AND specifically why each of the other 3 distractor options is wrong or incomplete."
       ].filter(Boolean).join("\n");
       const parts = resolvedText ? [
         {
@@ -2143,9 +2247,10 @@ ${resolvedText.slice(0, 65e3)}`
                 items: { type: Type.STRING }
               },
               correctIndex: { type: Type.INTEGER },
+              sourceRef: { type: Type.STRING },
               explanation: { type: Type.STRING }
             },
-            required: ["id", "question", "options", "correctIndex", "explanation"]
+            required: ["id", "question", "options", "correctIndex", "sourceRef", "explanation"]
           }
         }
       };
@@ -2160,7 +2265,7 @@ ${resolvedText.slice(0, 65e3)}`
           contents: { parts },
           config: {
             thinkingConfig: disableThinking ? void 0 : buildThinkingConfig(model, "low"),
-            systemInstruction: "You are an ultra-efficient university exam prep coach. Produce an exam-ready breakdown, 5 crisp flashcards, and 5 accurate multiple-choice quiz questions directly grounded in the handout. Use clean Unicode math notation (\xD7, \xF7, \u2212, \xB2, \u221A) and never output raw LaTeX dollar signs.",
+            systemInstruction: "You are a rigorous university professor and exam coach. Produce: (1) an exam breakdown with Core Concepts, Key Formulas & Definitions, and Common Exam Traps citing exact page/slide markers, (2) 8-12 active-recall flashcards testing conceptual depth and edge cases, and (3) 5 university exam-difficulty MCQs with sourceRef citations and explanations covering both why the correct answer is right and why the other choices are wrong. Use clean Unicode math notation and never output raw LaTeX dollar signs.",
             responseMimeType: "application/json",
             responseSchema: {
               type: Type.OBJECT,
@@ -2176,11 +2281,19 @@ ${resolvedText.slice(0, 65e3)}`
       const parsed = parseGeminiJson(response.text, "study pack");
       const finalTitle = customTitle || (typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : fallbackTitle);
       const topics = Array.isArray(parsed.topics) ? parsed.topics.filter((t) => typeof t === "string" && t.trim().length > 0).map((t) => t.trim().replace(/^#/, "").slice(0, 40)).slice(0, 8) : [];
-      const examBreakdown = typeof parsed.examBreakdown === "string" && parsed.examBreakdown.trim() ? parsed.examBreakdown.trim().slice(0, 2e4) : `## Exam Breakdown
+      const examBreakdown = typeof parsed.examBreakdown === "string" && parsed.examBreakdown.trim() ? parsed.examBreakdown.trim().slice(0, 2e4) : `## Core Concepts
 
-Key concepts extracted from **${finalTitle}**.`;
+Key exam concepts extracted from **${finalTitle}**.
+
+## Key Formulas & Definitions
+
+Review handout equations and terms.
+
+## Common Exam Traps
+
+Double-check assumptions and boundary cases.`;
       const finalContentText = (resolvedText || (typeof parsed.transcribedText === "string" ? parsed.transcribedText.trim() : "") || examBreakdown).slice(0, 6e4);
-      const flashcards = (Array.isArray(parsed.flashcards) ? parsed.flashcards : []).slice(0, 8).filter((c) => c && (c.front || c.back)).map((c) => ({
+      const flashcards = (Array.isArray(parsed.flashcards) ? parsed.flashcards : []).slice(0, 12).filter((c) => c && (c.front || c.back)).map((c) => ({
         front: String(c.front || "Key Concept").trim().slice(0, 1e3),
         back: String(c.back || "Review handout section.").trim().slice(0, 4e3)
       }));
@@ -2188,11 +2301,13 @@ Key concepts extracted from **${finalTitle}**.`;
         const opts = Array.isArray(q.options) ? q.options.slice(0, 4).map(String) : [];
         while (opts.length < 4) opts.push(`Option ${opts.length + 1}`);
         const safeIdx = typeof q.correctIndex === "number" && q.correctIndex >= 0 && q.correctIndex < 4 ? q.correctIndex : 0;
+        const sourceRef = typeof q.sourceRef === "string" && q.sourceRef.trim() ? q.sourceRef.trim().slice(0, 80) : void 0;
         return {
           id: q.id || `q_${idx + 1}`,
           question: String(q.question || `Question ${idx + 1}`),
           options: opts,
           correctIndex: safeIdx,
+          ...sourceRef ? { sourceRef } : {},
           explanation: String(q.explanation || "Review the lecture breakdown for details.")
         };
       });
@@ -2232,9 +2347,15 @@ Key concepts extracted from **${finalTitle}**.`;
       }
       const ai = getGenAIClient();
       const prompt = [
-        "Create a high-yield 5-question university exam quiz based strictly on this lecture note.",
-        "Each question must have exactly 4 distinct answer choices (options array of length 4), one clear correctIndex (0 to 3), and a concise 1-2 sentence explanation referencing the concept or formula in the note.",
-        "Mix conceptual understanding and applied problem-solving where appropriate."
+        "Create a rigorous 5-question university exam quiz grounded strictly in this lecture handout.",
+        "Mix conceptual application, scenario analysis, and quantitative/problem-solving questions where applicable.",
+        "Every question MUST include:",
+        '- id: short identifier (e.g. "q1")',
+        "- question: clear university exam-level stem",
+        "- options: array of exactly 4 plausible, distinct choices",
+        "- correctIndex: integer 0-3",
+        '- sourceRef: exact page/slide or section reference (e.g. "Slide 14", "Page 3")',
+        "- explanation: 2-4 sentences explaining BOTH why the correct option is right AND why the remaining distractor options are wrong."
       ].join("\n");
       const parts = await buildSingleNoteParts(body, prompt);
       const response = await runWithGeminiRetryAndFallback(
@@ -2243,7 +2364,7 @@ Key concepts extracted from **${finalTitle}**.`;
           contents: { parts },
           config: {
             thinkingConfig: disableThinking ? void 0 : buildThinkingConfig(model, "low"),
-            systemInstruction: "You are a university exam coach creating rigorous, fair, accurate 5-question quizzes directly grounded in the provided lecture note.",
+            systemInstruction: "You are a university professor writing challenging, fair 5-question exam quizzes grounded in the lecture note. Always include exact page/slide sourceRef and explain why the right option works and why distractors fail.",
             responseMimeType: "application/json",
             responseSchema: {
               type: Type.OBJECT,
@@ -2260,9 +2381,10 @@ Key concepts extracted from **${finalTitle}**.`;
                         items: { type: Type.STRING }
                       },
                       correctIndex: { type: Type.INTEGER },
+                      sourceRef: { type: Type.STRING },
                       explanation: { type: Type.STRING }
                     },
-                    required: ["id", "question", "options", "correctIndex", "explanation"]
+                    required: ["id", "question", "options", "correctIndex", "sourceRef", "explanation"]
                   }
                 }
               },
@@ -2279,11 +2401,13 @@ Key concepts extracted from **${finalTitle}**.`;
         const opts = Array.isArray(q.options) ? q.options.slice(0, 4).map(String) : [];
         while (opts.length < 4) opts.push(`Option ${opts.length + 1}`);
         const safeIdx = typeof q.correctIndex === "number" && q.correctIndex >= 0 && q.correctIndex < 4 ? q.correctIndex : 0;
+        const sourceRef = typeof q.sourceRef === "string" && q.sourceRef.trim() ? q.sourceRef.trim().slice(0, 80) : void 0;
         return {
           id: q.id || `q_${idx + 1}`,
           question: String(q.question || `Question ${idx + 1}`),
           options: opts,
           correctIndex: safeIdx,
+          ...sourceRef ? { sourceRef } : {},
           explanation: String(q.explanation || "Review the lecture section for details.")
         };
       });

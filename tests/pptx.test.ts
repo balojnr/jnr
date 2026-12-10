@@ -165,9 +165,9 @@ test('extractPptxSlidesFromBuffer sorts slides numerically and extracts titles, 
   assert.equal(result.slideCount, 10);
   assert.equal(result.warning, undefined);
 
-  const idx1 = result.contentText.indexOf('--- Slide 1: Pharmacology Week 3: Antihypertensives ---');
-  const idx2 = result.contentText.indexOf('--- Slide 2: Topic 2 ---');
-  const idx10 = result.contentText.indexOf('--- Slide 10: Clinical Monitoring Summary ---');
+  const idx1 = result.contentText.indexOf('[Slide 1] Pharmacology Week 3: Antihypertensives');
+  const idx2 = result.contentText.indexOf('[Slide 2] Topic 2');
+  const idx10 = result.contentText.indexOf('[Slide 10] Clinical Monitoring Summary');
 
   assert.ok(idx1 >= 0, 'Slide 1 header present');
   assert.ok(idx2 > idx1, 'Slide 2 follows Slide 1');
@@ -225,10 +225,18 @@ test('Legacy .ppt vs .pptx file detection and Vault card helpers work accurately
   const pptxMeta = {
     fileName: 'NURS401_Slides.pptx',
     mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-    contentText: '--- Slide 1: Intro ---\nBody\n\n--- Slide 2: Wrap ---\nEnd',
+    contentText: '[Slide 1] Intro\nBody\n\n[Slide 2] Wrap\nEnd',
   };
   assert.equal(getNoteFileTypeBadge(pptxMeta), 'PPTX');
   assert.equal(extractSlideCountFromNote(pptxMeta), 2);
+  assert.equal(
+    extractSlideCountFromNote({
+      fileName: 'NURS401_Legacy.pptx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      contentText: '--- Slide 1: Intro ---\nBody\n\n--- Slide 2: Wrap ---\nEnd',
+    }),
+    2
+  );
   assert.equal(
     getNoteFileTypeBadge({ fileName: 'notes.docx', mimeType: 'application/octet-stream' }),
     'DOCX'

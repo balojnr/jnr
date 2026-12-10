@@ -43,6 +43,7 @@ import {
 } from './lib/localStore';
 import { processFileForUpload } from './lib/fileProcessor';
 import {
+  hydrateOfflineStudyPacks,
   listCachedQuizNoteIds,
   listCachedStudyPackNoteIds,
   listOfflineNoteIds,
@@ -58,7 +59,6 @@ import {
   ensureUserProfile,
   flushPendingSubmissions,
   generateStudyPackViaApi,
-  incrementUserQuizCount,
   incrementUserUploadCount,
   recordUserActive,
   reviewCloudFlashcard,
@@ -264,7 +264,11 @@ export default function App() {
   const refreshOfflineCacheState = useCallback(async (targetUid: string) => {
     const readyIds = new Set<string>(listCachedStudyPackNoteIds(targetUid));
     try {
-      const fileIds = await listOfflineNoteIds(targetUid);
+      const [hydratedPackIds, fileIds] = await Promise.all([
+        hydrateOfflineStudyPacks(targetUid),
+        listOfflineNoteIds(targetUid),
+      ]);
+      for (const id of hydratedPackIds) readyIds.add(id);
       for (const id of fileIds) readyIds.add(id);
     } catch {
       // Ignore IndexedDB inspection errors
@@ -752,9 +756,11 @@ export default function App() {
             'Saving handout to vault'
           );
 
-          // Sync original binary non-blockingly so Drop-to-Quiz stays under 15 seconds
-          void uploadCloudNoteFile(user.uid, newNote, payload.file).catch(() => {});
-          void incrementUserUploadCount(user.uid);
+          // Avoid burning mobile data with heavy PDF/DOCX/PPTX binary uploads; keep lightweight images synced and full binaries cached locally in IndexedDB
+          if (payload.file.size <= 1.5 * 1024 * 1024 && resolvedMime.startsWith('image/')) {
+            void uploadCloudNoteFile(user.uid, newNote, payload.file).catch(() => {});
+          }
+          await incrementUserUploadCount(user.uid);
         } else {
           if (newCourse) {
             void createCloudCourse(
@@ -855,8 +861,8 @@ export default function App() {
               fileName: processed.file.name,
               mimeType: processed.mimeType,
               title: resolvedTitle,
-              contentText: processed.contentText,
-              base64Data: processed.base64Data,
+              contentText: processed.aiPayloadText || processed.contentText,
+              base64Data: processed.kind === 'image' ? processed.base64Data : undefined,
             },
             controller.signal
           );
@@ -1025,10 +1031,6 @@ export default function App() {
       const attemptId = sanitizeId(meta?.attemptId || generateId('quiz'));
       const answers = meta?.answers || [];
       const passedLocally = total > 0 && score / total >= 0.6;
-
-      if (isCloudConnected && user) {
-        void incrementUserQuizCount(user.uid);
-      }
 
       const pendingItem = await enqueuePendingSubmission({
         attemptId,
@@ -1315,7 +1317,7 @@ export default function App() {
                 className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
               >
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span>Offline Ready</span>
+                <span>Saved Offline</span>
               </span>
             )}
           </div>

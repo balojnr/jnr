@@ -308,7 +308,7 @@ export function LibraryView({
             </div>
 
             <p className="text-[11px] font-mono text-slate-400">
-              PDF, DOCX, PPTX, TXT, MD, or whiteboard photo · Max 10 MB
+              PDF, DOCX, PPTX, TXT, MD, or whiteboard photo · Max 20 MB · Processed in browser
             </p>
 
             {!isCloudConnected && notes.length === 0 && (
@@ -350,7 +350,7 @@ export function LibraryView({
               setActionError(null);
               onClearDropError();
             }}
-            className="min-h-[36px] px-2 underline shrink-0 cursor-pointer"
+            className="min-h-[44px] px-3 underline shrink-0 cursor-pointer"
           >
             Dismiss
           </button>
@@ -474,7 +474,7 @@ export function LibraryView({
                               <span aria-hidden="true">·</span>
                               <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
                                 <CheckCircle2 className="w-3 h-3 shrink-0" />
-                                <span>Offline Ready</span>
+                                <span>Saved Offline</span>
                               </span>
                             </>
                           )}

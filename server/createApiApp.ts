@@ -1125,15 +1125,22 @@ export function createApiApp(): Express {
 
       const instructions = [
         `Analyze the university lecture handout "${fileName}" (Course: ${courseCode}).`,
-        'Return clean JSON with:',
+        'Notice the handout may include page or slide markers like [Page N] or [Slide N]. Cite exact page or slide numbers wherever present.',
+        'Return clean JSON matching these strict university exam standards:',
         '- title: Concise lecture handout title (<= 140 chars).',
-        '- topics: 3 to 4 concise exam topic tags (no # prefix, each <= 32 chars).',
-        '- examBreakdown: High-yield exam study guide in Markdown (sections: "## Exam Breakdown", "### Core Concepts", "### Formulas & Rules", "### Likely Exam Traps"). Keep it punchy, scannable, and faithful to the handout (plain Unicode math notation, no raw $ LaTeX).',
+        '- topics: 3 to 5 concise exam topic tags (no # prefix, each <= 32 chars).',
+        '- examBreakdown: High-signal university exam study guide in Markdown using EXACTLY these three sections: "## Core Concepts", "## Key Formulas & Definitions", and "## Common Exam Traps". Cite exact [Page N] or [Slide N] markers next to claims, formulas, and traps. Use clean Unicode math notation (×, ÷, −, ², √, ≥, ≤) and never output raw $ LaTeX.',
         resolvedText
           ? ''
-          : '- transcribedText: Cleanly formatted readable transcription of the key lecture content from the uploaded document/image (up to 25,000 chars).',
-        '- flashcards: Exactly 5 crisp Q&A flashcards (front = concise exam question/prompt, back = clear direct answer with formula/rule if relevant).',
-        '- questions: Exactly 5 rigorous university exam MCQs grounded in this handout. Each has id, question, options (array of exactly 4 distinct strings), correctIndex (integer 0-3), and concise 1-2 line explanation.',
+          : '- transcribedText: Cleanly formatted readable transcription of the key lecture content from the uploaded whiteboard/image (up to 25,000 chars).',
+        '- flashcards: Generate between 8 and 12 concise active-recall flashcards (aim for 10). Focus on conceptual "why/how" mechanisms, edge cases, boundary conditions, and formula applications—avoid trivial vocabulary unless critical for exams.',
+        '- questions: Exactly 5 university exam-difficulty MCQs mixing conceptual application, scenario analysis, and quantitative/problem-solving questions where applicable. Every question MUST include:',
+        '  * id: short identifier (e.g., "q1")',
+        '  * question: clear, unambiguous university exam stem',
+        '  * options: array of exactly 4 plausible, distinct choices (strong distractors based on common student misconceptions)',
+        '  * correctIndex: integer 0-3',
+        '  * sourceRef: exact handout citation such as "Slide 14", "Page 3", or section title',
+        '  * explanation: clear 2-4 sentence explanation detailing BOTH why the correct answer is right AND specifically why each of the other 3 distractor options is wrong or incomplete.',
       ]
         .filter(Boolean)
         .join('\n');
@@ -1179,9 +1186,10 @@ export function createApiApp(): Express {
                 items: { type: Type.STRING },
               },
               correctIndex: { type: Type.INTEGER },
+              sourceRef: { type: Type.STRING },
               explanation: { type: Type.STRING },
             },
-            required: ['id', 'question', 'options', 'correctIndex', 'explanation'],
+            required: ['id', 'question', 'options', 'correctIndex', 'sourceRef', 'explanation'],
           },
         },
       };
@@ -1200,7 +1208,7 @@ export function createApiApp(): Express {
             config: {
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
               systemInstruction:
-                'You are an ultra-efficient university exam prep coach. Produce an exam-ready breakdown, 5 crisp flashcards, and 5 accurate multiple-choice quiz questions directly grounded in the handout. Use clean Unicode math notation (×, ÷, −, ², √) and never output raw LaTeX dollar signs.',
+                'You are a rigorous university professor and exam coach. Produce: (1) an exam breakdown with Core Concepts, Key Formulas & Definitions, and Common Exam Traps citing exact page/slide markers, (2) 8-12 active-recall flashcards testing conceptual depth and edge cases, and (3) 5 university exam-difficulty MCQs with sourceRef citations and explanations covering both why the correct answer is right and why the other choices are wrong. Use clean Unicode math notation and never output raw LaTeX dollar signs.',
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -1225,6 +1233,7 @@ export function createApiApp(): Express {
           question?: string;
           options?: string[];
           correctIndex?: number;
+          sourceRef?: string;
           explanation?: string;
         }>;
       }>(response.text, 'study pack');
@@ -1245,7 +1254,7 @@ export function createApiApp(): Express {
       const examBreakdown =
         typeof parsed.examBreakdown === 'string' && parsed.examBreakdown.trim()
           ? parsed.examBreakdown.trim().slice(0, 20000)
-          : `## Exam Breakdown\n\nKey concepts extracted from **${finalTitle}**.`;
+          : `## Core Concepts\n\nKey exam concepts extracted from **${finalTitle}**.\n\n## Key Formulas & Definitions\n\nReview handout equations and terms.\n\n## Common Exam Traps\n\nDouble-check assumptions and boundary cases.`;
 
       const finalContentText = (
         resolvedText ||
@@ -1254,7 +1263,7 @@ export function createApiApp(): Express {
       ).slice(0, 60000);
 
       const flashcards = (Array.isArray(parsed.flashcards) ? parsed.flashcards : [])
-        .slice(0, 8)
+        .slice(0, 12)
         .filter((c) => c && (c.front || c.back))
         .map((c) => ({
           front: String(c.front || 'Key Concept').trim().slice(0, 1000),
@@ -1270,11 +1279,16 @@ export function createApiApp(): Express {
             typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < 4
               ? q.correctIndex
               : 0;
+          const sourceRef =
+            typeof q.sourceRef === 'string' && q.sourceRef.trim()
+              ? q.sourceRef.trim().slice(0, 80)
+              : undefined;
           return {
             id: q.id || `q_${idx + 1}`,
             question: String(q.question || `Question ${idx + 1}`),
             options: opts,
             correctIndex: safeIdx,
+            ...(sourceRef ? { sourceRef } : {}),
             explanation: String(q.explanation || 'Review the lecture breakdown for details.'),
           };
         });
@@ -1321,9 +1335,15 @@ export function createApiApp(): Express {
 
       const ai = getGenAIClient();
       const prompt = [
-        'Create a high-yield 5-question university exam quiz based strictly on this lecture note.',
-        'Each question must have exactly 4 distinct answer choices (options array of length 4), one clear correctIndex (0 to 3), and a concise 1-2 sentence explanation referencing the concept or formula in the note.',
-        'Mix conceptual understanding and applied problem-solving where appropriate.',
+        'Create a rigorous 5-question university exam quiz grounded strictly in this lecture handout.',
+        'Mix conceptual application, scenario analysis, and quantitative/problem-solving questions where applicable.',
+        'Every question MUST include:',
+        '- id: short identifier (e.g. "q1")',
+        '- question: clear university exam-level stem',
+        '- options: array of exactly 4 plausible, distinct choices',
+        '- correctIndex: integer 0-3',
+        '- sourceRef: exact page/slide or section reference (e.g. "Slide 14", "Page 3")',
+        '- explanation: 2-4 sentences explaining BOTH why the correct option is right AND why the remaining distractor options are wrong.',
       ].join('\n');
 
       const parts = await buildSingleNoteParts(body, prompt);
@@ -1336,7 +1356,7 @@ export function createApiApp(): Express {
             config: {
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
               systemInstruction:
-                'You are a university exam coach creating rigorous, fair, accurate 5-question quizzes directly grounded in the provided lecture note.',
+                'You are a university professor writing challenging, fair 5-question exam quizzes grounded in the lecture note. Always include exact page/slide sourceRef and explain why the right option works and why distractors fail.',
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -1353,9 +1373,10 @@ export function createApiApp(): Express {
                           items: { type: Type.STRING },
                         },
                         correctIndex: { type: Type.INTEGER },
+                        sourceRef: { type: Type.STRING },
                         explanation: { type: Type.STRING },
                       },
-                      required: ['id', 'question', 'options', 'correctIndex', 'explanation'],
+                      required: ['id', 'question', 'options', 'correctIndex', 'sourceRef', 'explanation'],
                     },
                   },
                 },
@@ -1374,6 +1395,7 @@ export function createApiApp(): Express {
           question?: string;
           options?: string[];
           correctIndex?: number;
+          sourceRef?: string;
           explanation?: string;
         }>;
       }>(response.text, 'quiz');
@@ -1387,11 +1409,16 @@ export function createApiApp(): Express {
             typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < 4
               ? q.correctIndex
               : 0;
+          const sourceRef =
+            typeof q.sourceRef === 'string' && q.sourceRef.trim()
+              ? q.sourceRef.trim().slice(0, 80)
+              : undefined;
           return {
             id: q.id || `q_${idx + 1}`,
             question: String(q.question || `Question ${idx + 1}`),
             options: opts,
             correctIndex: safeIdx,
+            ...(sourceRef ? { sourceRef } : {}),
             explanation: String(q.explanation || 'Review the lecture section for details.'),
           };
         });

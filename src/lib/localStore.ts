@@ -10,8 +10,8 @@ import {
 } from '../types/vault';
 import {
   deleteOfflineFile,
+  ensureOfflineStores,
   getOfflineFile,
-  OFFLINE_FILES_STORE,
   OFFLINE_IDB_NAME,
   OFFLINE_IDB_VERSION,
   OFFLINE_OUTBOX_STORE,
@@ -95,14 +95,7 @@ function openFilesDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(OFFLINE_IDB_NAME, OFFLINE_IDB_VERSION);
     request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(OFFLINE_FILES_STORE)) {
-        db.createObjectStore(OFFLINE_FILES_STORE, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(OFFLINE_OUTBOX_STORE)) {
-        const outbox = db.createObjectStore(OFFLINE_OUTBOX_STORE, { keyPath: 'id' });
-        outbox.createIndex('ownerId', 'ownerId', { unique: false });
-      }
+      ensureOfflineStores(request.result);
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error || new Error('Unable to open IndexedDB.'));
