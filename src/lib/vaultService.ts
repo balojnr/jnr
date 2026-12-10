@@ -7,6 +7,9 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  increment,
+  limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -50,6 +53,7 @@ import {
   type QuantLabResponse,
   type QuizResponse,
   type QuizResultRecord,
+  type StudyPackResponse,
   type StudyPlanResponse,
   type StudyTodoItem,
   type SubmissionReceipt,
@@ -108,6 +112,9 @@ export async function ensureUserProfile(user: User): Promise<void> {
           email,
           displayName,
           photoURL,
+          lastActiveAt: serverTimestamp(),
+          totalUploads: 0,
+          quizzesCompleted: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
@@ -121,6 +128,7 @@ export async function ensureUserProfile(user: User): Promise<void> {
       email,
       displayName,
       photoURL,
+      lastActiveAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
     if (!existingData?.createdAt) {
@@ -129,6 +137,47 @@ export async function ensureUserProfile(user: User): Promise<void> {
     await updateDoc(ref, updatePayload);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function recordUserActive(uid: string): Promise<void> {
+  if (!uid || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+  try {
+    const safeUid = sanitizeId(uid);
+    await updateDoc(doc(requireFirestoreDb(), 'users', safeUid), {
+      lastActiveAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking retention telemetry
+  }
+}
+
+export async function incrementUserUploadCount(uid: string): Promise<void> {
+  if (!uid || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+  try {
+    const safeUid = sanitizeId(uid);
+    await updateDoc(doc(requireFirestoreDb(), 'users', safeUid), {
+      totalUploads: increment(1),
+      lastActiveAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking retention telemetry
+  }
+}
+
+export async function incrementUserQuizCount(uid: string): Promise<void> {
+  if (!uid || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+  try {
+    const safeUid = sanitizeId(uid);
+    await updateDoc(doc(requireFirestoreDb(), 'users', safeUid), {
+      quizzesCompleted: increment(1),
+      lastActiveAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking retention telemetry
   }
 }
 
@@ -984,6 +1033,26 @@ export async function extractNoteViaApi(
   );
 }
 
+export async function generateStudyPackViaApi(
+  payload: {
+    noteId?: string;
+    courseCode?: string;
+    fileName: string;
+    mimeType: string;
+    title?: string;
+    contentText?: string;
+    base64Data?: string;
+  },
+  signal?: AbortSignal
+): Promise<StudyPackResponse> {
+  return fetchJsonPost<StudyPackResponse>(
+    '/api/study-pack',
+    payload,
+    'Failed to generate study breakdown and quiz',
+    signal
+  );
+}
+
 export async function generateQuizViaApi(payload: {
   noteId?: string;
   title: string;
@@ -1402,6 +1471,83 @@ export async function submitCloudFeedback(input: SubmitFeedbackInput): Promise<s
     return feedbackId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export interface SubmitFeedbackApiResponse {
+  ok: boolean;
+  id: string;
+  savedToFirestore: boolean;
+}
+
+export async function submitFeedbackViaApi(payload: {
+  category: FeedbackCategory;
+  message: string;
+  courseDepartment?: string;
+  email?: string | null;
+  userAgent?: string;
+  currentRoute?: string;
+  feedbackId?: string;
+  clientTimestampMs?: number;
+}): Promise<SubmitFeedbackApiResponse> {
+  return fetchJsonPost<SubmitFeedbackApiResponse>(
+    '/api/feedback',
+    payload,
+    'Failed to save feedback'
+  );
+}
+
+export interface FeedbackInboxItem {
+  id: string;
+  uid: string;
+  email?: string;
+  category: FeedbackCategory;
+  message: string;
+  courseDepartment?: string;
+  currentRoute?: string;
+  userAgent?: string;
+  clientTimestampMs?: number;
+}
+
+export async function listAdminFeedback(): Promise<FeedbackInboxItem[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(requireFirestoreDb(), 'feedback'),
+        orderBy('createdAt', 'desc'),
+        limit(50)
+      )
+    );
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        id: d.id,
+        uid: String(data.uid || ''),
+        email: typeof data.email === 'string' ? data.email : undefined,
+        category: (typeof data.category === 'string'
+          ? data.category
+          : 'General') as FeedbackCategory,
+        message: String(data.message || ''),
+        courseDepartment:
+          typeof data.courseDepartment === 'string' ? data.courseDepartment : undefined,
+        currentRoute:
+          typeof data.currentRoute === 'string' ? data.currentRoute : undefined,
+        userAgent: typeof data.userAgent === 'string' ? data.userAgent : undefined,
+        clientTimestampMs:
+          typeof data.clientTimestampMs === 'number' ? data.clientTimestampMs : undefined,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'feedback');
+  }
+}
+
+export async function deleteAdminFeedback(feedbackId: string): Promise<void> {
+  const safeId = sanitizeId(feedbackId);
+  try {
+    await deleteDoc(doc(requireFirestoreDb(), 'feedback', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `feedback/${safeId}`);
   }
 }
 

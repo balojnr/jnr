@@ -1,5 +1,9 @@
 import { inferMimeType, VAULT_LIMITS } from '../types/vault';
 import {
+  buildWorkerPolyfillBootstrap,
+  needsWorkerPolyfillShim,
+} from './polyfills';
+import {
   extractPptxSlidesFromBuffer,
   IMAGE_HEAVY_PPTX_WARNING,
   LEGACY_PPT_ERROR,
@@ -13,7 +17,37 @@ async function loadPdfJs() {
     import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'),
   ]);
   if (!pdfWorkerConfigured) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
+    let configuredPort = false;
+    if (
+      needsWorkerPolyfillShim() &&
+      typeof window !== 'undefined' &&
+      typeof Worker !== 'undefined'
+    ) {
+      try {
+        const absoluteWorkerUrl = new URL(workerMod.default, window.location.href).href;
+        const shimSource = buildWorkerPolyfillBootstrap(absoluteWorkerUrl);
+        const blobUrl = URL.createObjectURL(
+          new Blob([shimSource], { type: 'application/javascript' })
+        );
+        const worker = new Worker(blobUrl, {
+          type: 'module',
+        });
+        setTimeout(() => {
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }, 15_000);
+        pdfjsLib.GlobalWorkerOptions.workerPort = worker;
+        configuredPort = true;
+      } catch {
+        configuredPort = false;
+      }
+    }
+    if (!configuredPort) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
+    }
     pdfWorkerConfigured = true;
   }
   return pdfjsLib;

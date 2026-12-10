@@ -2,6 +2,7 @@ import {
   sanitizeId,
   type QuantLabResponse,
   type QuizResponse,
+  type StudyPackFlashcard,
 } from '../types/vault';
 
 export const OFFLINE_IDB_NAME = 'klasvault_user_blobs_db';
@@ -37,10 +38,22 @@ export interface CachedQuantEntry extends QuantLabResponse {
   cachedAtMs: number;
 }
 
+export interface CachedStudyPack {
+  noteId: string;
+  title: string;
+  courseCode: string;
+  examBreakdown: string;
+  topics: string[];
+  flashcards: StudyPackFlashcard[];
+  quiz: QuizResponse;
+  cachedAtMs: number;
+}
+
 // In-memory fallback when IndexedDB or localStorage is unavailable (e.g. unit tests / restricted storage)
 const memoryFilesFallback = new Map<string, OfflineFileRecord>();
 const memoryQuizFallback = new Map<string, Record<string, CachedQuizEntry>>();
 const memoryQuantFallback = new Map<string, Record<string, CachedQuantEntry>>();
+const memoryStudyPackFallback = new Map<string, Record<string, CachedStudyPack>>();
 
 const cacheListeners = new Set<(userId?: string) => void>();
 
@@ -194,6 +207,25 @@ export async function deleteOfflineFile(userId: string, noteId: string): Promise
       // Ignore missing entry
     }
   }
+  const studyPackKey = cachedStudyPacksStorageKey(userId);
+  const studyPacks = readLocalJsonMap<CachedStudyPack>(studyPackKey, memoryStudyPackFallback);
+  if (studyPacks[noteId]) {
+    delete studyPacks[noteId];
+    writeLocalJsonMap(studyPackKey, studyPacks, memoryStudyPackFallback);
+  }
+  const quizKey = cachedQuizzesStorageKey(userId);
+  const quizzes = readLocalJsonMap<CachedQuizEntry>(quizKey, memoryQuizFallback);
+  if (quizzes[noteId]) {
+    delete quizzes[noteId];
+    writeLocalJsonMap(quizKey, quizzes, memoryQuizFallback);
+  }
+  const quantKey = cachedQuantStorageKey(userId);
+  const quants = readLocalJsonMap<CachedQuantEntry>(quantKey, memoryQuantFallback);
+  if (quants[noteId]) {
+    delete quants[noteId];
+    writeLocalJsonMap(quantKey, quants, memoryQuantFallback);
+  }
+
   notifyOfflineCacheChange(userId);
 }
 
@@ -377,6 +409,63 @@ export function listCachedQuizNoteIds(userId: string): string[] {
   const key = cachedQuizzesStorageKey(userId);
   const map = readLocalJsonMap<CachedQuizEntry>(key, memoryQuizFallback);
   return Object.keys(map).filter((id) => Boolean(map[id]?.questions?.length));
+}
+
+function cachedStudyPacksStorageKey(userId: string): string {
+  return `klasvault_${getSafeOwner(userId)}_study_packs`;
+}
+
+export function saveCachedStudyPack(
+  userId: string,
+  noteId: string,
+  pack: Omit<CachedStudyPack, 'noteId' | 'cachedAtMs'>
+): void {
+  if (!noteId) return;
+  const key = cachedStudyPacksStorageKey(userId);
+  const current = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
+  current[noteId] = {
+    noteId,
+    title: pack.title,
+    courseCode: pack.courseCode,
+    examBreakdown: pack.examBreakdown || '',
+    topics: Array.isArray(pack.topics) ? pack.topics : [],
+    flashcards: Array.isArray(pack.flashcards) ? pack.flashcards : [],
+    quiz: pack.quiz || { questions: [] },
+    cachedAtMs: Date.now(),
+  };
+  writeLocalJsonMap(key, current, memoryStudyPackFallback);
+
+  if (pack.quiz?.questions?.length) {
+    const qKey = cachedQuizzesStorageKey(userId);
+    const quizzes = readLocalJsonMap<CachedQuizEntry>(qKey, memoryQuizFallback);
+    quizzes[noteId] = {
+      ...pack.quiz,
+      noteId,
+      cachedAtMs: Date.now(),
+    };
+    writeLocalJsonMap(qKey, quizzes, memoryQuizFallback);
+  }
+
+  notifyOfflineCacheChange(userId);
+}
+
+export function getCachedStudyPack(userId: string, noteId: string): CachedStudyPack | null {
+  if (!noteId) return null;
+  const key = cachedStudyPacksStorageKey(userId);
+  const map = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
+  return map[noteId] || null;
+}
+
+export function listCachedStudyPackNoteIds(userId: string): string[] {
+  const key = cachedStudyPacksStorageKey(userId);
+  const map = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
+  return Object.keys(map).filter((id) => {
+    const entry = map[id];
+    return Boolean(
+      entry &&
+        (entry.examBreakdown || entry.flashcards?.length || entry.quiz?.questions?.length)
+    );
+  });
 }
 
 export function saveCachedQuantLab(userId: string, noteId: string, quant: QuantLabResponse): void {

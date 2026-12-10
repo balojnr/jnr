@@ -29,6 +29,19 @@
           "description": "Optional avatar URL from auth provider.",
           "maxLength": 500
         },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the user's latest active study session."
+        },
+        "totalUploads": {
+          "type": "integer",
+          "description": "Total number of lecture handouts uploaded by the user."
+        },
+        "quizzesCompleted": {
+          "type": "integer",
+          "description": "Total number of 5-question practice quizzes completed by the user."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

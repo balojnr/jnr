@@ -78,13 +78,20 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL',
+          'lastActiveAt', 'totalUploads', 'quizzesCompleted',
+          'createdAt', 'updatedAt'
+        ])
         && isValidId(data.uid)
         && data.uid == userId
         && data.uid == request.auth.uid
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 320
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('lastActiveAt' in data) || data.lastActiveAt is timestamp)
+        && (!('totalUploads' in data) || (data.totalUploads is int && data.totalUploads >= 0 && data.totalUploads <= 1000000))
+        && (!('quizzesCompleted' in data) || (data.quizzesCompleted is int && data.quizzesCompleted >= 0 && data.quizzesCompleted <= 1000000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -333,7 +340,10 @@ service cloud.firestore {
         && isOwnerUid(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (!('lastActiveAt' in incoming()) || incoming().lastActiveAt == request.time)
+        && (!('totalUploads' in incoming()) || incoming().totalUploads == 0)
+        && (!('quizzesCompleted' in incoming()) || incoming().quizzesCompleted == 0);
       allow update: if isValidId(userId)
         && isOwnerUid(userId)
         && isValidUserProfile(incoming(), userId)
@@ -343,9 +353,16 @@ service cloud.firestore {
           (!('createdAt' in existing()) && incoming().createdAt == request.time)
         )
         && incoming().updatedAt == request.time
+        && (!('lastActiveAt' in incoming()) || incoming().lastActiveAt == request.time || ('lastActiveAt' in existing() && incoming().lastActiveAt == existing().lastActiveAt))
+        && (!('totalUploads' in incoming()) || ('totalUploads' in existing() ? (incoming().totalUploads == existing().totalUploads || incoming().totalUploads == existing().totalUploads + 1) : (incoming().totalUploads == 0 || incoming().totalUploads == 1)))
+        && (!('quizzesCompleted' in incoming()) || ('quizzesCompleted' in existing() ? (incoming().quizzesCompleted == existing().quizzesCompleted || incoming().quizzesCompleted == existing().quizzesCompleted + 1) : (incoming().quizzesCompleted == 0 || incoming().quizzesCompleted == 1)))
         && (
-          ('createdAt' in existing() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt'])) ||
-          (!('createdAt' in existing()) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'createdAt', 'updatedAt']))
+          ('createdAt' in existing() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'email', 'photoURL', 'lastActiveAt', 'totalUploads', 'quizzesCompleted', 'updatedAt'
+          ])) ||
+          (!('createdAt' in existing()) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'email', 'photoURL', 'lastActiveAt', 'totalUploads', 'quizzesCompleted', 'createdAt', 'updatedAt'
+          ]))
         );
       allow delete: if isValidId(userId) && isOwnerUid(userId);
 

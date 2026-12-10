@@ -201,6 +201,68 @@ export interface QuizResponse {
   quizToken?: string;
 }
 
+export interface StudyPackFlashcard {
+  front: string;
+  back: string;
+}
+
+export interface StudyPackResponse {
+  title: string;
+  topics: string[];
+  examBreakdown: string;
+  contentText: string;
+  flashcards: StudyPackFlashcard[];
+  quiz: QuizResponse;
+}
+
+export const HANDOUT_BREAKDOWN_DELIMITER = '\n\n--- Full Handout Text ---\n\n';
+
+export function composeNoteContentWithBreakdown(
+  examBreakdown: string,
+  handoutText: string
+): string {
+  const cleanBreakdown = (examBreakdown || '').trim();
+  const cleanHandout = (handoutText || '').trim();
+  if (!cleanBreakdown) return cleanHandout.slice(0, VAULT_LIMITS.CONTENT_TEXT_MAX);
+  if (!cleanHandout || cleanHandout === cleanBreakdown) {
+    return cleanBreakdown.slice(0, VAULT_LIMITS.CONTENT_TEXT_MAX);
+  }
+  const combined = `${cleanBreakdown}${HANDOUT_BREAKDOWN_DELIMITER}${cleanHandout}`;
+  if (combined.length <= VAULT_LIMITS.CONTENT_TEXT_MAX) {
+    return combined;
+  }
+  const maxHandout = Math.max(
+    0,
+    VAULT_LIMITS.CONTENT_TEXT_MAX - cleanBreakdown.length - HANDOUT_BREAKDOWN_DELIMITER.length
+  );
+  if (maxHandout < 200) {
+    return cleanBreakdown.slice(0, VAULT_LIMITS.CONTENT_TEXT_MAX);
+  }
+  return `${cleanBreakdown}${HANDOUT_BREAKDOWN_DELIMITER}${cleanHandout.slice(0, maxHandout)}`;
+}
+
+export function splitNoteBreakdownAndText(contentText: string): {
+  examBreakdown: string;
+  handoutText: string;
+} {
+  const raw = (contentText || '').trim();
+  const idx = raw.indexOf(HANDOUT_BREAKDOWN_DELIMITER.trim());
+  if (idx >= 0) {
+    const marker = '--- Full Handout Text ---';
+    const markerPos = raw.indexOf(marker);
+    if (markerPos >= 0) {
+      return {
+        examBreakdown: raw.slice(0, markerPos).trim(),
+        handoutText: raw.slice(markerPos + marker.length).trim(),
+      };
+    }
+  }
+  return {
+    examBreakdown: '',
+    handoutText: raw,
+  };
+}
+
 export interface SubmissionRequest {
   attemptId: string;
   noteId: string;

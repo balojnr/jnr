@@ -130,6 +130,75 @@
         Enable JavaScript to sign in, upload lecture handouts, practice quizzes, and chat with the AI tutor.
       </p>
     </noscript>
+    <script>
+      (function (g) {
+        var patched = false;
+        if (typeof Object.hasOwn !== 'function') {
+          patched = true;
+          Object.defineProperty(Object, 'hasOwn', {
+            value: function hasOwn(target, key) {
+              if (target === null || target === undefined) {
+                throw new TypeError('Cannot convert undefined or null to object');
+              }
+              return Object.prototype.hasOwnProperty.call(Object(target), key);
+            },
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        if (typeof Array.prototype.at !== 'function') {
+          patched = true;
+          Object.defineProperty(Array.prototype, 'at', {
+            value: function at(index) {
+              var len = this.length >>> 0;
+              var n = Number(index);
+              var i = n !== n || n === 0 ? 0 : Math.trunc(n);
+              var k = i >= 0 ? i : len + i;
+              return k < 0 || k >= len ? undefined : this[k];
+            },
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        if (typeof String.prototype.at !== 'function') {
+          patched = true;
+          Object.defineProperty(String.prototype, 'at', {
+            value: function at(index) {
+              var str = String(this);
+              var len = str.length;
+              var n = Number(index);
+              var i = n !== n || n === 0 ? 0 : Math.trunc(n);
+              var k = i >= 0 ? i : len + i;
+              return k < 0 || k >= len ? undefined : str.charAt(k);
+            },
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        if (typeof Promise.withResolvers !== 'function') {
+          patched = true;
+          Object.defineProperty(Promise, 'withResolvers', {
+            value: function withResolvers() {
+              var resolve, reject;
+              var promise = new Promise(function (res, rej) {
+                resolve = res;
+                reject = rej;
+              });
+              return { promise: promise, resolve: resolve, reject: reject };
+            },
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        if (patched) {
+          g.__kvNeedsWorkerPolyfill = true;
+        }
+      })(typeof globalThis !== 'undefined' ? globalThis : window);
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

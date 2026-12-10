@@ -511,6 +511,133 @@ function gradeAndRecordSubmission(input, options) {
   return receipt;
 }
 
+// server/firestoreFeedback.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+import path2 from "node:path";
+var VALID_FEEDBACK_CATEGORIES = /* @__PURE__ */ new Set([
+  "Bug Report",
+  "Feature Request",
+  "Study Content",
+  "General"
+]);
+function resolveServerFirebaseTarget(env = process.env) {
+  let fileConfig = {};
+  const candidatePaths = [
+    path2.resolve(process.cwd(), "firebase-applet-config.json"),
+    path2.resolve(process.cwd(), "..", "firebase-applet-config.json")
+  ];
+  if (typeof process.argv[1] === "string" && process.argv[1]) {
+    candidatePaths.push(path2.resolve(path2.dirname(process.argv[1]), "firebase-applet-config.json"));
+    candidatePaths.push(
+      path2.resolve(path2.dirname(process.argv[1]), "..", "firebase-applet-config.json")
+    );
+  }
+  for (const configPath of candidatePaths) {
+    try {
+      const raw = readFileSync2(configPath, "utf8");
+      fileConfig = JSON.parse(raw);
+      break;
+    } catch {
+    }
+  }
+  const projectId = (env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || env.VITE_FIREBASE_PROJECT_ID || env.FIREBASE_PROJECT_ID || (typeof fileConfig.projectId === "string" ? fileConfig.projectId : "")).trim();
+  if (!projectId) {
+    return void 0;
+  }
+  const databaseId = (env.NEXT_PUBLIC_FIREBASE_DATABASE_ID || env.VITE_FIREBASE_DATABASE_ID || (typeof fileConfig.firestoreDatabaseId === "string" ? fileConfig.firestoreDatabaseId : "") || "(default)").trim();
+  const apiKey = (env.NEXT_PUBLIC_FIREBASE_API_KEY || env.VITE_FIREBASE_API_KEY || (typeof fileConfig.apiKey === "string" ? fileConfig.apiKey : "")).trim();
+  return {
+    projectId,
+    databaseId,
+    apiKey: apiKey || void 0
+  };
+}
+function sanitizeFeedbackId(rawId) {
+  const cleaned = (rawId || "").trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 128);
+  if (cleaned) return cleaned;
+  return `fb_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+function buildFirestoreFeedbackCommitBody(target, input) {
+  const feedbackId = sanitizeFeedbackId(input.feedbackId);
+  const safeUid = sanitizeFeedbackId(input.uid);
+  const safeCategory = VALID_FEEDBACK_CATEGORIES.has(input.category) ? input.category : "General";
+  const cleanMessage = input.message.trim().slice(0, 1e3);
+  if (!cleanMessage) {
+    throw new Error("Feedback message is required.");
+  }
+  const timestampMs = Math.max(
+    0,
+    Math.round(
+      typeof input.clientTimestampMs === "number" && Number.isFinite(input.clientTimestampMs) ? input.clientTimestampMs : Date.now()
+    )
+  );
+  const fields = {
+    uid: { stringValue: safeUid },
+    category: { stringValue: safeCategory },
+    message: { stringValue: cleanMessage },
+    userAgent: { stringValue: (input.userAgent || "unknown").slice(0, 500) },
+    currentRoute: { stringValue: (input.currentRoute || "/").slice(0, 200) },
+    clientTimestampMs: { integerValue: String(timestampMs) }
+  };
+  const cleanEmail = input.email?.trim();
+  if (cleanEmail) {
+    fields.email = { stringValue: cleanEmail.slice(0, 320) };
+  }
+  const cleanCourse = input.courseDepartment?.trim();
+  if (cleanCourse) {
+    fields.courseDepartment = { stringValue: cleanCourse.slice(0, 120) };
+  }
+  const documentName = `projects/${target.projectId}/databases/${target.databaseId}/documents/feedback/${feedbackId}`;
+  return {
+    feedbackId,
+    body: {
+      writes: [
+        {
+          update: {
+            name: documentName,
+            fields
+          },
+          updateTransforms: [
+            {
+              fieldPath: "createdAt",
+              setToServerValue: "REQUEST_TIME"
+            }
+          ],
+          currentDocument: {
+            exists: false
+          }
+        }
+      ]
+    }
+  };
+}
+async function writeFeedbackToFirestoreRest(idToken, input, env = process.env) {
+  const target = resolveServerFirebaseTarget(env);
+  if (!target) {
+    throw new Error("Firebase Firestore project is not configured on the server.");
+  }
+  const { feedbackId, body } = buildFirestoreFeedbackCommitBody(target, input);
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    target.projectId
+  )}/databases/${encodeURIComponent(target.databaseId)}/documents:commit`;
+  const url = target.apiKey ? `${baseUrl}?key=${encodeURIComponent(target.apiKey)}` : baseUrl;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "");
+    throw new Error(
+      `Failed to save feedback to Firestore (${response.status}): ${errText.slice(0, 200)}`
+    );
+  }
+  return { feedbackId };
+}
+
 // server/zipSafety.ts
 import zlib from "zlib";
 var MAX_DOCX_COMPRESSED_BYTES = 10 * 1024 * 1024;
@@ -1745,24 +1872,34 @@ function createApiApp() {
   app.use(
     [
       "/api/extract",
+      "/api/study-pack",
       "/api/quiz",
       "/api/quant-lab",
       "/api/solve-math",
       "/api/study-plan",
       "/api/chat",
-      "/api/submissions"
+      "/api/submissions",
+      "/api/feedback"
     ],
     verifyApiAuthMiddleware
   );
   app.use(
-    ["/api/extract", "/api/quiz", "/api/quant-lab", "/api/solve-math", "/api/study-plan", "/api/chat"],
+    [
+      "/api/extract",
+      "/api/study-pack",
+      "/api/quiz",
+      "/api/quant-lab",
+      "/api/solve-math",
+      "/api/study-plan",
+      "/api/chat"
+    ],
     aiRateLimiter
   );
   const parseSmallJson = express.json({ limit: "2mb" });
   const parseMediumJson = express.json({ limit: "6mb" });
   const parseUploadJson = express.json({ limit: "22mb" });
   app.use((req, res, next) => {
-    if (req.path === "/api/extract" || req.path === "/api/chat") {
+    if (req.path === "/api/extract" || req.path === "/api/study-pack" || req.path === "/api/chat") {
       parseUploadJson(req, res, next);
     } else if (req.path === "/api/quiz" || req.path === "/api/quant-lab" || req.path === "/api/solve-math") {
       parseMediumJson(req, res, next);
@@ -1919,6 +2056,169 @@ function createApiApp() {
       res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
+  app.post("/api/study-pack", async (req, res) => {
+    let clientClosed = false;
+    res.on("close", () => {
+      if (!res.writableFinished) clientClosed = true;
+    });
+    try {
+      const body = req.body;
+      const fileName = (body.fileName || "Lecture Handout").slice(0, 200);
+      const mimeType = inferServerMimeType(fileName, body.mimeType).slice(0, 150);
+      const customTitle = typeof body.title === "string" ? body.title.trim() : "";
+      const courseCode = typeof body.courseCode === "string" && body.courseCode.trim() ? body.courseCode.trim().toUpperCase().slice(0, 32) : "GENERAL";
+      const contentText = typeof body.contentText === "string" ? body.contentText : "";
+      const base64Data = typeof body.base64Data === "string" ? body.base64Data : "";
+      if (!contentText.trim() && !base64Data.trim()) {
+        res.status(400).json({ error: "Uploaded handout payload is empty." });
+        return;
+      }
+      const lowerName = fileName.toLowerCase();
+      const isDocx = mimeType.includes("wordprocessingml") || lowerName.endsWith(".docx");
+      const isPptx = mimeType.includes("presentationml") || lowerName.endsWith(".pptx");
+      let resolvedText = contentText.trim();
+      if (!resolvedText && isDocx && base64Data.trim()) {
+        resolvedText = await extractDocxTextFromBase64(base64Data);
+      } else if (!resolvedText && isPptx && base64Data.trim()) {
+        resolvedText = await extractPptxTextFromBase64(base64Data, fileName);
+      }
+      const fallbackTitle = customTitle || fileName.replace(/\.[^/.]+$/, "").trim() || "Lecture Handout";
+      if ((isDocx || isPptx) && !resolvedText) {
+        res.status(422).json({
+          error: isPptx ? `No selectable text found inside "${fileName}". Export it as PDF so visual slides can be analyzed.` : `Could not extract text from "${fileName}". Try exporting as PDF or removing password protection.`,
+          code: "UNREADABLE_HANDOUT"
+        });
+        return;
+      }
+      const ai = getGenAIClient();
+      const safeInlineMime = mimeType === "application/octet-stream" ? "application/pdf" : mimeType;
+      const instructions = [
+        `Analyze the university lecture handout "${fileName}" (Course: ${courseCode}).`,
+        "Return clean JSON with:",
+        "- title: Concise lecture handout title (<= 140 chars).",
+        "- topics: 3 to 4 concise exam topic tags (no # prefix, each <= 32 chars).",
+        '- examBreakdown: High-yield exam study guide in Markdown (sections: "## Exam Breakdown", "### Core Concepts", "### Formulas & Rules", "### Likely Exam Traps"). Keep it punchy, scannable, and faithful to the handout (plain Unicode math notation, no raw $ LaTeX).',
+        resolvedText ? "" : "- transcribedText: Cleanly formatted readable transcription of the key lecture content from the uploaded document/image (up to 25,000 chars).",
+        "- flashcards: Exactly 5 crisp Q&A flashcards (front = concise exam question/prompt, back = clear direct answer with formula/rule if relevant).",
+        "- questions: Exactly 5 rigorous university exam MCQs grounded in this handout. Each has id, question, options (array of exactly 4 distinct strings), correctIndex (integer 0-3), and concise 1-2 line explanation."
+      ].filter(Boolean).join("\n");
+      const parts = resolvedText ? [
+        {
+          text: `${instructions}
+
+--- HANDOUT CONTENT ---
+${resolvedText.slice(0, 65e3)}`
+        }
+      ] : [
+        await buildGeminiBinaryPart(safeInlineMime, base64Data, fileName),
+        { text: instructions }
+      ];
+      const schemaProps = {
+        title: { type: Type.STRING },
+        topics: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING }
+        },
+        examBreakdown: { type: Type.STRING },
+        flashcards: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              front: { type: Type.STRING },
+              back: { type: Type.STRING }
+            },
+            required: ["front", "back"]
+          }
+        },
+        questions: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              question: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING }
+              },
+              correctIndex: { type: Type.INTEGER },
+              explanation: { type: Type.STRING }
+            },
+            required: ["id", "question", "options", "correctIndex", "explanation"]
+          }
+        }
+      };
+      const requiredFields = ["title", "topics", "examBreakdown", "flashcards", "questions"];
+      if (!resolvedText) {
+        schemaProps.transcribedText = { type: Type.STRING };
+        requiredFields.push("transcribedText");
+      }
+      const response = await runWithGeminiRetryAndFallback(
+        (model, disableThinking) => ai.models.generateContent({
+          model,
+          contents: { parts },
+          config: {
+            thinkingConfig: disableThinking ? void 0 : buildThinkingConfig(model, "low"),
+            systemInstruction: "You are an ultra-efficient university exam prep coach. Produce an exam-ready breakdown, 5 crisp flashcards, and 5 accurate multiple-choice quiz questions directly grounded in the handout. Use clean Unicode math notation (\xD7, \xF7, \u2212, \xB2, \u221A) and never output raw LaTeX dollar signs.",
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: schemaProps,
+              required: requiredFields
+            }
+          }
+        }),
+        void 0,
+        FAST_MODEL_CHAIN,
+        () => clientClosed
+      );
+      const parsed = parseGeminiJson(response.text, "study pack");
+      const finalTitle = customTitle || (typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : fallbackTitle);
+      const topics = Array.isArray(parsed.topics) ? parsed.topics.filter((t) => typeof t === "string" && t.trim().length > 0).map((t) => t.trim().replace(/^#/, "").slice(0, 40)).slice(0, 8) : [];
+      const examBreakdown = typeof parsed.examBreakdown === "string" && parsed.examBreakdown.trim() ? parsed.examBreakdown.trim().slice(0, 2e4) : `## Exam Breakdown
+
+Key concepts extracted from **${finalTitle}**.`;
+      const finalContentText = (resolvedText || (typeof parsed.transcribedText === "string" ? parsed.transcribedText.trim() : "") || examBreakdown).slice(0, 6e4);
+      const flashcards = (Array.isArray(parsed.flashcards) ? parsed.flashcards : []).slice(0, 8).filter((c) => c && (c.front || c.back)).map((c) => ({
+        front: String(c.front || "Key Concept").trim().slice(0, 1e3),
+        back: String(c.back || "Review handout section.").trim().slice(0, 4e3)
+      }));
+      const questions = (Array.isArray(parsed.questions) ? parsed.questions : []).slice(0, 5).map((q, idx) => {
+        const opts = Array.isArray(q.options) ? q.options.slice(0, 4).map(String) : [];
+        while (opts.length < 4) opts.push(`Option ${opts.length + 1}`);
+        const safeIdx = typeof q.correctIndex === "number" && q.correctIndex >= 0 && q.correctIndex < 4 ? q.correctIndex : 0;
+        return {
+          id: q.id || `q_${idx + 1}`,
+          question: String(q.question || `Question ${idx + 1}`),
+          options: opts,
+          correctIndex: safeIdx,
+          explanation: String(q.explanation || "Review the lecture breakdown for details.")
+        };
+      });
+      const authUser = req.authUser;
+      const quizToken = questions.length > 0 ? signQuizAnswerKey({
+        uid: authUser?.uid || "guest",
+        noteId: (body.noteId || finalTitle || "note").slice(0, 128),
+        courseCode,
+        correctIndices: questions.map((q) => q.correctIndex)
+      }) : void 0;
+      res.json({
+        title: finalTitle.slice(0, 160),
+        topics,
+        examBreakdown,
+        contentText: finalContentText,
+        flashcards,
+        quiz: {
+          questions,
+          quizToken
+        }
+      });
+    } catch (error) {
+      const formatted = formatGeminiError(error);
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+    }
+  });
   app.post("/api/quiz", async (req, res) => {
     let clientClosed = false;
     res.on("close", () => {
@@ -2027,6 +2327,45 @@ function createApiApp() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Unable to grade quiz submission.";
       res.status(400).json({ error: msg });
+    }
+  });
+  app.post("/api/feedback", submissionRateLimiter, async (req, res) => {
+    const authUser = req.authUser;
+    const authHeader = req.headers.authorization;
+    const idToken = typeof authHeader === "string" && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!authUser || authUser.isGuest || !idToken) {
+      res.status(401).json({
+        error: "Please sign in to submit feedback to KlasVault.",
+        code: "SIGN_IN_REQUIRED"
+      });
+      return;
+    }
+    const body = req.body;
+    const cleanMessage = typeof body.message === "string" ? body.message.trim().slice(0, 1e3) : "";
+    if (!cleanMessage) {
+      res.status(400).json({ error: "Feedback message is required.", code: "EMPTY_MESSAGE" });
+      return;
+    }
+    try {
+      const { feedbackId } = await writeFeedbackToFirestoreRest(idToken, {
+        uid: authUser.uid,
+        email: authUser.email || (typeof body.email === "string" ? body.email : void 0),
+        category: typeof body.category === "string" ? body.category : "General",
+        message: cleanMessage,
+        courseDepartment: typeof body.courseDepartment === "string" ? body.courseDepartment : void 0,
+        userAgent: typeof body.userAgent === "string" ? body.userAgent.slice(0, 500) : void 0,
+        currentRoute: typeof body.currentRoute === "string" ? body.currentRoute.slice(0, 200) : void 0,
+        feedbackId: typeof body.feedbackId === "string" ? body.feedbackId.slice(0, 128) : void 0,
+        clientTimestampMs: typeof body.clientTimestampMs === "number" ? body.clientTimestampMs : Date.now()
+      });
+      res.json({
+        ok: true,
+        id: feedbackId,
+        savedToFirestore: true
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Unable to save feedback right now.";
+      res.status(502).json({ error: msg, code: "FIRESTORE_WRITE_FAILED" });
     }
   });
   app.post("/api/quant-lab", async (req, res) => {
