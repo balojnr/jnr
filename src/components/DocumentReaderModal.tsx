@@ -11,6 +11,7 @@ import {
   Edit3,
   Layers,
   Loader2,
+  MessageSquareText,
   Plus,
   RefreshCw,
   RotateCw,
@@ -83,6 +84,7 @@ interface DocumentReaderModalProps {
   }) => Promise<void> | void;
   onReviewFlashcard?: (card: Flashcard, rating: FlashcardRating) => Promise<void> | void;
   onDeleteFlashcard?: (card: Flashcard) => Promise<void> | void;
+  onAskAi?: (note: LectureNote, initialPrompt?: string) => void;
   onMasterNote?: (
     note: LectureNote,
     score: number,
@@ -118,6 +120,7 @@ export function DocumentReaderModal({
   onCreateFlashcard,
   onReviewFlashcard,
   onDeleteFlashcard,
+  onAskAi,
   onMasterNote,
 }: DocumentReaderModalProps) {
   const [viewMode, setViewMode] = useState<StudyViewerTab>(initialViewMode);
@@ -847,6 +850,17 @@ export function DocumentReaderModal({
               <Award className="w-4 h-4 shrink-0" />
               <span>5-Q Quiz</span>
             </button>
+
+            {onAskAi && (
+              <button
+                type="button"
+                onClick={() => onAskAi(note)}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3 rounded-lg text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <MessageSquareText className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>Ask AI</span>
+              </button>
+            )}
 
             {(isPdf || isImage) && (hasBinaryViewer || loadingBlob) && (
               <button

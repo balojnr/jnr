@@ -8,6 +8,7 @@ import {
   FileUp,
   Layers,
   Loader2,
+  MessageSquareText,
   Search,
   Sparkles,
   Trash2,
@@ -51,6 +52,7 @@ interface LibraryViewProps {
   onDropHandout: (file: File, courseCode: string) => Promise<void> | void;
   openPickerSignal?: number;
   onOpenReader: (note: LectureNote, initialTab?: StudyViewerTab) => void;
+  onAskAi?: (note: LectureNote, initialPrompt?: string) => void;
   onDeleteNote: (note: LectureNote) => Promise<void> | void;
   onNotify?: (message: string, variant?: 'success' | 'info' | 'error') => void;
 }
@@ -103,6 +105,7 @@ export function LibraryView({
   onDropHandout,
   openPickerSignal = 0,
   onOpenReader,
+  onAskAi,
   onDeleteNote,
   onNotify,
 }: LibraryViewProps) {
@@ -567,12 +570,12 @@ export function LibraryView({
 
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="pt-3 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-2"
+                      className="pt-3 border-t border-slate-100 dark:border-slate-800/80 grid grid-cols-2 sm:flex sm:items-center gap-2"
                     >
                       <button
                         type="button"
                         onClick={() => onOpenReader(note, 'breakdown')}
-                        className="min-h-[44px] flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+                        className="min-h-[44px] sm:flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
                       >
                         <BookOpen className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
                         <span>Breakdown</span>
@@ -581,11 +584,22 @@ export function LibraryView({
                       <button
                         type="button"
                         onClick={() => onOpenReader(note, 'flashcards')}
-                        className="min-h-[44px] flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+                        className="min-h-[44px] sm:flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
                       >
                         <Layers className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                         <span>Flashcards</span>
                       </button>
+
+                      {onAskAi && (
+                        <button
+                          type="button"
+                          onClick={() => onAskAi(note)}
+                          className="min-h-[44px] sm:flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <MessageSquareText className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                          <span>Ask AI</span>
+                        </button>
+                      )}
 
                       <button
                         type="button"
@@ -596,7 +610,7 @@ export function LibraryView({
                             ? 'Connect to internet to generate 5-Q quiz'
                             : undefined
                         }
-                        className="min-h-[44px] flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-xs font-semibold bg-[#2563EB] text-white hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
+                        className="min-h-[44px] sm:flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-xs font-semibold bg-[#2563EB] text-white hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
                       >
                         <Award className="w-3.5 h-3.5 shrink-0" />
                         <span>5-Q Quiz</span>

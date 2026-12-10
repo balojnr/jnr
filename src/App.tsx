@@ -5,10 +5,10 @@ import {
   BookOpen,
   CheckCircle2,
   CloudOff,
-  FileUp,
   Layers,
   LogOut,
   MessageSquarePlus,
+  MessageSquareText,
   Moon,
   Sparkles,
   Sun,
@@ -35,6 +35,7 @@ import {
   loadUserScopedLibrary,
   purgeLegacyGlobalStorage,
   saveFileBlob,
+  saveUserChats,
   saveUserCourses,
   saveUserFlashcards,
   saveUserNotes,
@@ -42,6 +43,7 @@ import {
   updatePendingSubmissionError,
 } from './lib/localStore';
 import { processFileForUpload } from './lib/fileProcessor';
+import { capCleanTextForAiPayload } from './lib/textNormalization';
 import {
   hydrateOfflineStudyPacks,
   listCachedQuizNoteIds,
@@ -54,6 +56,7 @@ import {
   createCloudCourse,
   createCloudFlashcard,
   createCloudNote,
+  deleteCloudChatSession,
   deleteCloudFlashcard,
   deleteCloudNote,
   ensureUserProfile,
@@ -62,6 +65,7 @@ import {
   incrementUserUploadCount,
   recordUserActive,
   reviewCloudFlashcard,
+  saveCloudChatSession,
   syncQuizAttemptSubmission,
   updateCloudNote,
   uploadCloudNoteFile,
@@ -75,7 +79,11 @@ import {
   pickCourseColor,
   sanitizeId,
   sanitizeTopics,
+  splitNoteBreakdownAndText,
   VAULT_LIMITS,
+  type ChatAttachment,
+  type ChatMessage,
+  type ChatSession,
   type CourseFolder,
   type Flashcard,
   type FlashcardRating,
@@ -102,6 +110,9 @@ const FlashcardsModal = lazy(() =>
 );
 const FeedbackContactModal = lazy(() =>
   import('./components/FeedbackContactModal').then((m) => ({ default: m.FeedbackContactModal }))
+);
+const StudyChatView = lazy(() =>
+  import('./components/StudyChatView').then((m) => ({ default: m.StudyChatView }))
 );
 
 function generateId(prefix: string): string {
@@ -134,12 +145,28 @@ function mergeById<T extends { id: string }>(primary: T[], fallback: T[]): T[] {
   return Array.from(map.values());
 }
 
+function noteToChatAttachment(note: LectureNote): ChatAttachment {
+  const { handoutText } = splitNoteBreakdownAndText(note.contentText || '');
+  const rawText = (handoutText || note.contentText || '').trim();
+  return {
+    id: note.id,
+    source: 'library',
+    courseCode: note.courseCode,
+    title: note.title,
+    fileName: note.fileName,
+    mimeType: note.mimeType,
+    fileSize: note.fileSize,
+    contentText: capCleanTextForAiPayload(rawText, 50_000),
+  };
+}
+
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = safeStorageGet('klasvault_theme') || safeStorageGet('docvault_theme');
     return saved ? saved === 'dark' : true;
   });
 
+  const [activeWorkspaceView, setActiveWorkspaceView] = useState<'library' | 'chat'>('library');
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>('all');
 
   // Auth & isolated demo session state
@@ -180,15 +207,24 @@ export default function App() {
   // Per-user scoped local state (powers instant offline startup & guest/demo mode)
   const [localCourses, setLocalCourses] = useState<CourseFolder[]>([]);
   const [localNotes, setLocalNotes] = useState<LectureNote[]>([]);
+  const [localChats, setLocalChats] = useState<ChatSession[]>([]);
   const [localQuizResults, setLocalQuizResults] = useState<QuizResultRecord[]>([]);
   const [localFlashcards, setLocalFlashcards] = useState<Flashcard[]>([]);
 
   // Per-user Firestore state
   const [cloudCourses, setCloudCourses] = useState<CourseFolder[]>([]);
   const [cloudNotes, setCloudNotes] = useState<LectureNote[]>([]);
+  const [cloudChats, setCloudChats] = useState<ChatSession[]>([]);
   const [cloudQuizAttempts, setCloudQuizAttempts] = useState<QuizResultRecord[]>([]);
   const [cloudFlashcards, setCloudFlashcards] = useState<Flashcard[]>([]);
   const [cloudNotesServerReady, setCloudNotesServerReady] = useState(false);
+
+  // Ask AI Chat state
+  const [attachedNotes, setAttachedNotes] = useState<ChatAttachment[]>([]);
+  const [examCramMode, setExamCramMode] = useState(false);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [draftPrompt, setDraftPrompt] = useState<string | null>(null);
 
   // Drop-to-Quiz Processing State
   const [processingProgress, setProcessingProgress] =
@@ -230,6 +266,11 @@ export default function App() {
     if (cloudNotesServerReady && isOnline) return cloudNotes;
     return mergeById(cloudNotes, localNotes).sort((a, b) => b.createdAtMs - a.createdAtMs);
   }, [isCloudConnected, cloudNotesServerReady, isOnline, cloudNotes, localNotes]);
+
+  const chatSessions = useMemo(() => {
+    const merged = isCloudConnected ? mergeById(cloudChats, localChats) : localChats;
+    return [...merged].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  }, [isCloudConnected, cloudChats, localChats]);
 
   const flashcards = useMemo(() => {
     if (!isCloudConnected) return localFlashcards;
@@ -324,6 +365,11 @@ export default function App() {
 
   useEffect(() => {
     if (loadedForUidRef.current !== activeUserId) return;
+    saveUserChats(activeUserId, localChats);
+  }, [activeUserId, localChats]);
+
+  useEffect(() => {
+    if (loadedForUidRef.current !== activeUserId) return;
     saveUserQuizResults(activeUserId, localQuizResults);
   }, [activeUserId, localQuizResults]);
 
@@ -335,13 +381,21 @@ export default function App() {
   const resetWorkspaceState = useCallback(() => {
     setLocalCourses([]);
     setLocalNotes([]);
+    setLocalChats([]);
     setLocalQuizResults([]);
     setLocalFlashcards([]);
     setCloudCourses([]);
     setCloudNotes([]);
+    setCloudChats([]);
     setCloudQuizAttempts([]);
     setCloudFlashcards([]);
     setCloudNotesServerReady(false);
+    setAttachedNotes([]);
+    setExamCramMode(false);
+    setChatMessages([]);
+    setActiveChatId(null);
+    setDraftPrompt(null);
+    setActiveWorkspaceView('library');
     setReaderState(null);
     setFlashcardsModalState({ open: false });
     setLibraryFilter('all');
@@ -369,6 +423,7 @@ export default function App() {
       loadedForUidRef.current = nextUid;
       setLocalCourses(scoped.courses);
       setLocalNotes(scoped.notes);
+      setLocalChats(scoped.chats);
       setLocalQuizResults(scoped.quizResults);
       setLocalFlashcards(scoped.flashcards);
 
@@ -399,6 +454,7 @@ export default function App() {
       loadedForUidRef.current = nextUid;
       setLocalCourses(scoped.courses);
       setLocalNotes(scoped.notes);
+      setLocalChats(scoped.chats);
       setLocalQuizResults(scoped.quizResults);
       setLocalFlashcards(scoped.flashcards);
 
@@ -456,6 +512,11 @@ export default function App() {
       collection(db, 'users', uid, 'attempts'),
       where('ownerId', '==', uid),
       limit(100)
+    );
+    const chatsQuery = query(
+      collection(db, 'users', uid, 'chats'),
+      where('ownerId', '==', uid),
+      limit(50)
     );
 
     const handleListenerError = (error: unknown, path: string) => {
@@ -617,11 +678,57 @@ export default function App() {
       }
     );
 
+    const unsubChats = onSnapshot(
+      chatsQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        const list: ChatSession[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          const rawMessages = Array.isArray(data.messages) ? data.messages : [];
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || uid),
+            visibility: data.visibility === 'study_group' ? 'study_group' : 'private',
+            title: String(data.title || 'Study Chat'),
+            examCramMode: Boolean(data.examCramMode),
+            attachmentNoteIds: Array.isArray(data.attachmentNoteIds)
+              ? data.attachmentNoteIds.map(String)
+              : [],
+            messages: rawMessages.map((m: Record<string, unknown>, i: number) => ({
+              id: typeof m?.id === 'string' && m.id ? m.id : `m_${i}`,
+              role: m?.role === 'assistant' ? 'assistant' : 'user',
+              text: typeof m?.text === 'string' ? m.text : '',
+              attachmentLabels: Array.isArray(m?.attachmentLabels)
+                ? m.attachmentLabels.map(String)
+                : undefined,
+              createdAtMs:
+                typeof m?.createdAtMs === 'number' ? m.createdAtMs : Date.now(),
+            })),
+            createdAtMs: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
+            updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
+          };
+        });
+        list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        setCloudChats(list);
+        if (list.length > 0 || !snapshot.metadata.fromCache) {
+          setLocalChats(list);
+          saveUserChats(uid, list);
+        }
+      },
+      (error) => {
+        if (isFirestoreUnavailableError(error)) return;
+        const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+        if (msg.includes('missing or insufficient permissions')) return;
+        handleListenerError(error, `users/${uid}/chats`);
+      }
+    );
+
     return () => {
       unsubCourses();
       unsubNotes();
       unsubFlashcards();
       unsubAttempts();
+      unsubChats();
     };
   }, [authReady, user]);
 
@@ -1162,6 +1269,256 @@ export default function App() {
     [isCloudConnected, user]
   );
 
+  const handleAttachLibraryNote = useCallback((note: LectureNote) => {
+    const attachment = noteToChatAttachment(note);
+    setAttachedNotes((prev) =>
+      prev.some((a) => a.id === note.id) ? prev : [...prev, attachment]
+    );
+  }, []);
+
+  const handleAttachCourseFolder = useCallback(
+    (courseCode: string) => {
+      const targetUpper = courseCode.toUpperCase();
+      const matching = notes.filter((n) => n.courseCode.toUpperCase() === targetUpper);
+      if (matching.length === 0) return;
+      setAttachedNotes((prev) => {
+        const nextMap = new Map(prev.map((a) => [a.id, a]));
+        for (const n of matching) {
+          if (!nextMap.has(n.id)) {
+            nextMap.set(n.id, noteToChatAttachment(n));
+          }
+        }
+        return Array.from(nextMap.values());
+      });
+      setExamCramMode(true);
+    },
+    [notes]
+  );
+
+  const handleAttachDeviceFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      for (const file of list) {
+        try {
+          const processed = await processFileForUpload(file);
+          const textPayload = (processed.aiPayloadText || processed.contentText || '').trim();
+          const newAtt: ChatAttachment = {
+            id: generateId('att'),
+            source: 'device',
+            courseCode: 'Uploaded',
+            title: processed.file.name.replace(/\.[^/.]+$/, '') || processed.file.name,
+            fileName: processed.file.name,
+            mimeType: processed.mimeType,
+            fileSize: processed.file.size,
+            contentText: textPayload,
+            base64Data: processed.kind === 'image' ? processed.base64Data : undefined,
+          };
+          setAttachedNotes((prev) => {
+            const exists = prev.some(
+              (p) => p.fileName === newAtt.fileName && p.fileSize === newAtt.fileSize
+            );
+            return exists ? prev : [...prev, newAtt];
+          });
+          if (processed.warning) {
+            pushToast(processed.warning, 'info', 6000);
+          }
+        } catch (err) {
+          pushToast(formatExactError(err) || `Unable to attach "${file.name}".`, 'error');
+        }
+      }
+    },
+    [pushToast]
+  );
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setAttachedNotes((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const handleClearAttachments = useCallback(() => {
+    setAttachedNotes([]);
+  }, []);
+
+  const handleAskAiAboutNote = useCallback(
+    (note: LectureNote, initialPrompt?: string) => {
+      const attachment = noteToChatAttachment(note);
+      const alreadyAttached = attachedNotes.some((a) => a.id === note.id);
+      if (!alreadyAttached) {
+        if (chatMessages.length > 0) {
+          setActiveChatId(null);
+          setChatMessages([]);
+        }
+        setAttachedNotes([attachment]);
+        setExamCramMode(false);
+      }
+      if (initialPrompt?.trim()) {
+        setDraftPrompt(initialPrompt.trim());
+      }
+      setReaderState(null);
+      setFlashcardsModalState({ open: false });
+      setActiveWorkspaceView('chat');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [attachedNotes, chatMessages.length]
+  );
+
+  const handlePersistChatTurn = useCallback(
+    (nextMessages: ChatMessage[]) => {
+      if (nextMessages.length === 0) return;
+      const now = Date.now();
+      const firstUser = nextMessages.find((m) => m.role === 'user');
+      const existing = activeChatId
+        ? chatSessions.find((s) => s.id === activeChatId) ||
+          localChats.find((s) => s.id === activeChatId)
+        : undefined;
+      const sessionId = sanitizeId(activeChatId || generateId('chat'));
+      const derivedTitle =
+        existing?.title ||
+        (firstUser?.text || 'Study Chat')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 70) ||
+        'Study Chat';
+
+      const nextSession: ChatSession = {
+        id: sessionId,
+        ownerId: activeUserId,
+        visibility: existing?.visibility || 'private',
+        title: derivedTitle,
+        examCramMode: examCramMode || attachedNotes.length > 1,
+        attachmentNoteIds: attachedNotes
+          .filter((a) => a.source === 'library')
+          .map((a) => a.id),
+        messages: nextMessages,
+        createdAtMs: existing?.createdAtMs || now,
+        updatedAtMs: now,
+      };
+
+      setActiveChatId(sessionId);
+      setLocalChats((prev) => [nextSession, ...prev.filter((s) => s.id !== sessionId)]);
+
+      if (
+        isCloudConnected &&
+        user &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        const persistToCloud = async () => {
+          if (profileReadyUid !== user.uid) {
+            await ensureUserProfile(user);
+            setProfileReadyUid(user.uid);
+          }
+          await saveCloudChatSession(user.uid, nextSession);
+          void recordUserActive(user.uid);
+        };
+        void persistToCloud().catch((err) => {
+          console.warn('Cloud chat save warning:', err);
+        });
+      }
+    },
+    [
+      activeChatId,
+      activeUserId,
+      attachedNotes,
+      chatSessions,
+      examCramMode,
+      isCloudConnected,
+      localChats,
+      profileReadyUid,
+      user,
+    ]
+  );
+
+  const handleSelectChatSession = useCallback(
+    (session: ChatSession) => {
+      setActiveChatId(session.id);
+      setChatMessages(session.messages);
+      setExamCramMode(Boolean(session.examCramMode));
+      setDraftPrompt(null);
+      if (Array.isArray(session.attachmentNoteIds) && session.attachmentNoteIds.length > 0) {
+        const idSet = new Set(session.attachmentNoteIds);
+        setAttachedNotes(notes.filter((n) => idSet.has(n.id)).map(noteToChatAttachment));
+      } else {
+        setAttachedNotes([]);
+      }
+    },
+    [notes]
+  );
+
+  const handleDeleteChatSession = useCallback(
+    (chatId: string) => {
+      setLocalChats((prev) => prev.filter((s) => s.id !== chatId));
+      setCloudChats((prev) => prev.filter((s) => s.id !== chatId));
+      if (activeChatId === chatId) {
+        setActiveChatId(null);
+        setChatMessages([]);
+      }
+      if (
+        isCloudConnected &&
+        user &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        void deleteCloudChatSession(user.uid, chatId).catch((err) => {
+          console.warn('Cloud chat delete warning:', err);
+        });
+      }
+    },
+    [activeChatId, isCloudConnected, user]
+  );
+
+  const handleNewChatSession = useCallback(() => {
+    setActiveChatId(null);
+    setChatMessages([]);
+    setDraftPrompt(null);
+  }, []);
+
+  const handleSaveResponseAsNote = useCallback(
+    async (assistantText: string, attachments: ChatAttachment[]) => {
+      const courseCode =
+        attachments.find((a) => a.courseCode && a.courseCode !== 'Uploaded')?.courseCode ||
+        'GENERAL';
+      const firstLine = assistantText
+        .split('\n')
+        .map((l) => l.replace(/^#+\s*/, '').replace(/\*\*/g, '').trim())
+        .find((l) => l.length > 0);
+      const title = (firstLine || 'AI Study Explanation').slice(0, 80);
+      const mdFile = new File([assistantText], `${title.replace(/[^a-z0-9]+/gi, '_').toLowerCase()}.md`, {
+        type: 'text/markdown',
+      });
+      await handlePublishNote({
+        file: mdFile,
+        courseCode,
+        title,
+        topics: ['AI Tutor'],
+        contentText: assistantText,
+      });
+      pushToast('Saved AI explanation to your handouts.', 'success');
+    },
+    [handlePublishNote, pushToast]
+  );
+
+  const handleCreateFlashcardFromResponse = useCallback(
+    async (questionText: string, answerText: string, attachments: ChatAttachment[]) => {
+      const primary = attachments.find((a) => a.source === 'library') || attachments[0];
+      const cleanQuestion = questionText.trim() || 'Key Study Concept';
+      const cleanAnswer = answerText
+        .replace(/^#+\s*/gm, '')
+        .replace(/\*\*/g, '')
+        .trim()
+        .slice(0, VAULT_LIMITS.FLASHCARD_BACK_MAX);
+      await handleCreateFlashcard({
+        courseCode:
+          primary?.courseCode && primary.courseCode !== 'Uploaded'
+            ? primary.courseCode
+            : 'GENERAL',
+        noteId: primary?.source === 'library' ? primary.id : undefined,
+        noteTitle: primary?.title,
+        front: cleanQuestion.slice(0, VAULT_LIMITS.FLASHCARD_FRONT_MAX),
+        back: cleanAnswer,
+      });
+      pushToast('Flashcard added to your deck.', 'success');
+    },
+    [handleCreateFlashcard, pushToast]
+  );
+
   const handleImportGuestToCloud = useCallback(async () => {
     if (!isCloudConnected || !user || importingGuest) return;
     setImportingGuest(true);
@@ -1250,6 +1607,7 @@ export default function App() {
     loadedForUidRef.current = nextDemoId;
     setLocalCourses(scoped.courses);
     setLocalNotes(scoped.notes);
+    setLocalChats(scoped.chats);
     setLocalQuizResults(scoped.quizResults);
     setLocalFlashcards(scoped.flashcards);
     pushToast('Demo session active — saved locally on this device.', 'info');
@@ -1269,6 +1627,7 @@ export default function App() {
       loadedForUidRef.current = 'guest';
       setLocalCourses(guestScoped.courses);
       setLocalNotes(guestScoped.notes);
+      setLocalChats(guestScoped.chats);
       setLocalQuizResults(guestScoped.quizResults);
       setLocalFlashcards(guestScoped.flashcards);
       pushToast('Exited demo session', 'info');
@@ -1322,7 +1681,7 @@ export default function App() {
             )}
           </div>
 
-          {/* Desktop Navigation (Strictly Handouts, Flashcards, Feedback) */}
+          {/* Desktop Navigation (Handouts, Ask AI, Flashcards, Feedback) */}
           <nav
             aria-label="Primary navigation"
             className="hidden md:flex items-center h-full gap-5"
@@ -1330,13 +1689,35 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setActiveWorkspaceView('library');
                 setReaderState(null);
                 setFlashcardsModalState({ open: false });
               }}
-              className="min-h-[44px] inline-flex items-center gap-1.5 text-sm font-medium text-slate-900 dark:text-slate-100 hover:text-[#2563EB] transition-colors whitespace-nowrap cursor-pointer"
+              className={`min-h-[44px] inline-flex items-center gap-1.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeWorkspaceView === 'library'
+                  ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
             >
               <BookOpen className="w-4 h-4 shrink-0" />
               <span>Handouts</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveWorkspaceView('chat');
+                setReaderState(null);
+                setFlashcardsModalState({ open: false });
+              }}
+              className={`min-h-[44px] inline-flex items-center gap-1.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeWorkspaceView === 'chat'
+                  ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <MessageSquareText className="w-4 h-4 shrink-0" />
+              <span>Ask AI</span>
             </button>
 
             <button
@@ -1500,29 +1881,61 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 pb-20 md:pb-8">
-        <LibraryView
-          isCloudConnected={isCloudConnected}
-          isOnline={isOnline}
-          isDemoSession={isDemoSession}
-          offlineNoteIds={offlineNoteIds}
-          cachedQuizNoteIds={cachedQuizNoteIds}
-          onConnectCloud={handleOpenAuthModal}
-          onStartDemoSession={handleStartDemoSession}
-          courses={courses}
-          notes={notes}
-          filter={libraryFilter}
-          onFilterChange={setLibraryFilter}
-          processingProgress={processingProgress}
-          dropError={dropError}
-          onClearDropError={() => setDropError(null)}
-          onDropHandout={handleDropHandout}
-          openPickerSignal={openPickerSignal}
-          onOpenReader={(note, initialTab = 'breakdown') =>
-            setReaderState({ note, initialTab })
-          }
-          onDeleteNote={handleDeleteNote}
-          onNotify={pushToast}
-        />
+        {activeWorkspaceView === 'chat' ? (
+          <Suspense fallback={null}>
+            <StudyChatView
+              courses={courses}
+              libraryNotes={notes}
+              attachedNotes={attachedNotes}
+              onAttachLibraryNote={handleAttachLibraryNote}
+              onAttachCourseFolder={handleAttachCourseFolder}
+              onAttachDeviceFiles={handleAttachDeviceFiles}
+              onRemoveAttachment={handleRemoveAttachment}
+              onClearAttachments={handleClearAttachments}
+              examCramMode={examCramMode}
+              onToggleExamCramMode={setExamCramMode}
+              messages={chatMessages}
+              onMessagesChange={setChatMessages}
+              onPersistChatTurn={handlePersistChatTurn}
+              chatSessions={chatSessions}
+              activeChatId={activeChatId}
+              onSelectChatSession={handleSelectChatSession}
+              onDeleteChatSession={handleDeleteChatSession}
+              onNewChatSession={handleNewChatSession}
+              draftPrompt={draftPrompt}
+              onConsumeDraftPrompt={() => setDraftPrompt(null)}
+              isCloudConnected={isCloudConnected}
+              isOnline={isOnline}
+              onSaveResponseAsNote={handleSaveResponseAsNote}
+              onCreateFlashcardFromResponse={handleCreateFlashcardFromResponse}
+            />
+          </Suspense>
+        ) : (
+          <LibraryView
+            isCloudConnected={isCloudConnected}
+            isOnline={isOnline}
+            isDemoSession={isDemoSession}
+            offlineNoteIds={offlineNoteIds}
+            cachedQuizNoteIds={cachedQuizNoteIds}
+            onConnectCloud={handleOpenAuthModal}
+            onStartDemoSession={handleStartDemoSession}
+            courses={courses}
+            notes={notes}
+            filter={libraryFilter}
+            onFilterChange={setLibraryFilter}
+            processingProgress={processingProgress}
+            dropError={dropError}
+            onClearDropError={() => setDropError(null)}
+            onDropHandout={handleDropHandout}
+            openPickerSignal={openPickerSignal}
+            onOpenReader={(note, initialTab = 'breakdown') =>
+              setReaderState({ note, initialTab })
+            }
+            onAskAi={handleAskAiAboutNote}
+            onDeleteNote={handleDeleteNote}
+            onNotify={pushToast}
+          />
+        )}
       </main>
 
       {/* Mobile Bottom Nav Bar (>=44px tap height, 4 core actions) */}
@@ -1533,11 +1946,18 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
+            setActiveWorkspaceView('library');
             setReaderState(null);
             setFlashcardsModalState({ open: false });
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
-          className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-[#2563EB] dark:text-blue-400 cursor-pointer"
+          className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+            activeWorkspaceView === 'library' &&
+            !flashcardsModalState.open &&
+            !feedbackModalState.open
+              ? 'text-[#2563EB] dark:text-blue-400'
+              : 'text-slate-600 dark:text-slate-300'
+          }`}
         >
           <BookOpen className="w-4 h-4 shrink-0" />
           <span>Handouts</span>
@@ -1546,15 +1966,21 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
+            setActiveWorkspaceView('chat');
             setReaderState(null);
             setFlashcardsModalState({ open: false });
             window.scrollTo({ top: 0, behavior: 'smooth' });
-            setOpenPickerSignal((s) => s + 1);
           }}
-          className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+          className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+            activeWorkspaceView === 'chat' &&
+            !flashcardsModalState.open &&
+            !feedbackModalState.open
+              ? 'text-[#2563EB] dark:text-blue-400'
+              : 'text-slate-600 dark:text-slate-300'
+          }`}
         >
-          <FileUp className="w-4 h-4 shrink-0" />
-          <span>Upload</span>
+          <MessageSquareText className="w-4 h-4 shrink-0" />
+          <span>Ask AI</span>
         </button>
 
         <button
@@ -1600,6 +2026,7 @@ export default function App() {
             onCreateFlashcard={handleCreateFlashcard}
             onReviewFlashcard={handleReviewFlashcard}
             onDeleteFlashcard={handleDeleteFlashcard}
+            onAskAi={handleAskAiAboutNote}
             onMasterNote={handleMasterNote}
           />
         )}
@@ -1626,7 +2053,7 @@ export default function App() {
             isCloudConnected={isCloudConnected}
             userUid={user?.uid}
             userEmail={user?.email}
-            activeWorkspaceTab="library"
+            activeWorkspaceTab={activeWorkspaceView}
             onClose={() => setFeedbackModalState((prev) => ({ ...prev, open: false }))}
             onOpenAuth={handleOpenAuthModal}
             onSuccessToast={(msg) => pushToast(msg, 'success')}
