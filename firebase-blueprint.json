@@ -633,6 +633,61 @@
         "completedAtMs",
         "createdAt"
       ]
+    },
+    "FeedbackSubmission": {
+      "title": "FeedbackSubmission",
+      "description": "Student bug report, feature request, or general feedback submitted from KlasVault.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the submitting student.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional email of the submitting student.",
+          "maxLength": 320
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Bug Report", "Feature Request", "Study Content", "General"],
+          "description": "Feedback category."
+        },
+        "message": {
+          "type": "string",
+          "description": "Feedback message body (1 to 1,000 characters).",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "courseDepartment": {
+          "type": "string",
+          "description": "Optional course code or department.",
+          "maxLength": 120
+        },
+        "userAgent": {
+          "type": "string",
+          "description": "Client browser user agent metadata for mobile debugging.",
+          "maxLength": 500
+        },
+        "currentRoute": {
+          "type": "string",
+          "description": "Active route and workspace tab at submission time.",
+          "maxLength": 200
+        },
+        "clientTimestampMs": {
+          "type": "integer",
+          "description": "Client submission epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of feedback submission."
+        }
+      },
+      "required": ["uid", "category", "message", "createdAt"]
     }
   },
   "firestore": {
@@ -671,6 +726,10 @@
     "/users/{userId}/attempts/{attemptId}": {
       "schema": { "$ref": "#/entities/QuizAttempt" },
       "description": "Per-user immutable quiz submission history and verified receipts."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/FeedbackSubmission" },
+      "description": "Authenticated student feedback submissions; write-only for users, readable and deletable only by admins."
     }
   }
 }

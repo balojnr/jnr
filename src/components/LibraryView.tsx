@@ -28,6 +28,7 @@ import {
 import { formatExactError } from '../lib/firebase';
 import { resolveNoteBlob } from '../lib/vaultService';
 import { buildCourseShareUrl } from '../lib/shareCourse';
+import { getCanonicalAppShareUrl, handleShareLink } from '../lib/shareUrl';
 import {
   extractSlideCountFromNote,
   formatBytes,
@@ -66,6 +67,7 @@ interface LibraryViewProps {
   onDeleteNote: (note: LectureNote) => Promise<void> | void;
   onOpenFlashcards: (courseCode?: string) => void;
   onOpenGradebook: (courseCode?: string) => void;
+  onNotify?: (message: string, variant?: 'success' | 'info' | 'error') => void;
 }
 
 function buildReadableExcerpt(markdown: string): string {
@@ -102,11 +104,17 @@ export function LibraryView({
   onDeleteNote,
   onOpenFlashcards,
   onOpenGradebook,
+  onNotify,
 }: LibraryViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingNoteId, setDeletingNoteId] = useState<string | null>(null);
+  const [downloadingNoteId, setDownloadingNoteId] = useState<string | null>(null);
+  const [sharingCourseCode, setSharingCourseCode] = useState<string | null>(null);
   const [copiedCourseCode, setCopiedCourseCode] = useState<string | null>(null);
+  const [sharingApp, setSharingApp] = useState(false);
+  const [copiedAppLink, setCopiedAppLink] = useState(false);
   const [cachingNoteId, setCachingNoteId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [clockTick, setClockTick] = useState<number>(() => Date.now());
@@ -240,7 +248,9 @@ export function LibraryView({
   };
 
   const handleDirectDownload = async (note: LectureNote) => {
+    if (downloadingNoteId === note.id) return;
     setActionError(null);
+    setDownloadingNoteId(note.id);
     try {
       const resolvedBlob = await resolveNoteBlob(storageUserId, isCloudConnected, note);
       const baseName = (note.fileName || note.title || 'note').replace(/\.[^/.]+$/, '');
@@ -256,36 +266,88 @@ export function LibraryView({
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+      onNotify?.(`Downloaded ${downloadName}`, 'success');
     } catch (err) {
-      setActionError(formatExactError(err) || 'Unable to download this file right now.');
+      const message = formatExactError(err) || 'Unable to download this file right now.';
+      setActionError(message);
+      onNotify?.(message, 'error');
+    } finally {
+      setDownloadingNoteId((prev) => (prev === note.id ? null : prev));
     }
   };
 
   const handleShareCourseLink = async (course: CourseFolder) => {
+    const codeKey = course.code.toUpperCase();
+    if (sharingCourseCode === codeKey) return;
     setActionError(null);
+    setSharingCourseCode(codeKey);
     try {
-      const stats = courseStats.get(course.code.toUpperCase());
+      const stats = courseStats.get(codeKey);
       const shareUrl = await buildCourseShareUrl(course, stats?.notes || []);
-      try {
-        await navigator.clipboard.writeText(shareUrl);
-      } catch {
-        const textarea = document.createElement('textarea');
-        textarea.value = shareUrl;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        textarea.remove();
+      const result = await handleShareLink({
+        title: `${course.code} — KlasVault`,
+        text: `Check out ${course.code} study notes on KlasVault — AI Study Vault for University Course Notes & Flashcards`,
+        url: shareUrl,
+      });
+
+      if (result.status === 'cancelled') {
+        return;
       }
-      setCopiedCourseCode(course.code.toUpperCase());
+
+      if (result.status === 'failed') {
+        const message = 'Unable to copy link automatically. Please try again.';
+        setActionError(message);
+        onNotify?.(message, 'error');
+        return;
+      }
+
+      setCopiedCourseCode(codeKey);
       window.setTimeout(() => {
-        setCopiedCourseCode((prev) => (prev === course.code.toUpperCase() ? null : prev));
+        setCopiedCourseCode((prev) => (prev === codeKey ? null : prev));
       }, 2600);
+
+      if (result.status === 'copied') {
+        onNotify?.('Link copied to clipboard!', 'success');
+      } else {
+        onNotify?.(`Shared ${course.code} course link!`, 'success');
+      }
     } catch (err) {
-      setActionError(
-        formatExactError(err) || 'Unable to generate a share link for this course.'
+      const message =
+        formatExactError(err) || 'Unable to generate a share link for this course.';
+      setActionError(message);
+      onNotify?.(message, 'error');
+    } finally {
+      setSharingCourseCode((prev) => (prev === codeKey ? null : prev));
+    }
+  };
+
+  const handleShareAppLink = async () => {
+    if (sharingApp) return;
+    setActionError(null);
+    setSharingApp(true);
+    try {
+      const result = await handleShareLink({
+        title: 'KlasVault',
+        text: 'Check out KlasVault — AI Study Vault for University Course Notes & Flashcards',
+        url: getCanonicalAppShareUrl(),
+      });
+      if (result.status === 'cancelled') return;
+      if (result.status === 'failed') {
+        const message = 'Unable to copy link automatically. Please try again.';
+        setActionError(message);
+        onNotify?.(message, 'error');
+        return;
+      }
+      setCopiedAppLink(true);
+      window.setTimeout(() => setCopiedAppLink(false), 2600);
+      onNotify?.(
+        result.status === 'copied'
+          ? 'Link copied to clipboard!'
+          : 'Shared KlasVault link!',
+        'success'
       );
+    } finally {
+      setSharingApp(false);
     }
   };
 
@@ -437,6 +499,7 @@ export function LibraryView({
                   };
                   const isSelected = filter.toUpperCase() === course.code.toUpperCase();
                   const isCopied = copiedCourseCode === course.code.toUpperCase();
+                  const isSharing = sharingCourseCode === course.code.toUpperCase();
 
                   return (
                     <div
@@ -479,15 +542,18 @@ export function LibraryView({
                           </span>
                           <button
                             type="button"
+                            disabled={isSharing}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleShareCourseLink(course);
                             }}
                             title={isCopied ? 'Course link copied!' : `Share ${course.code} course link`}
                             aria-label={`Share ${course.code} course link`}
-                            className="p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
+                            className="p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/70 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                           >
-                            {isCopied ? (
+                            {isSharing ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" />
+                            ) : isCopied ? (
                               <Check className="w-3.5 h-3.5 text-emerald-500" />
                             ) : (
                               <Share2 className="w-3.5 h-3.5" />
@@ -643,10 +709,16 @@ export function LibraryView({
 
                   <button
                     type="button"
+                    disabled={sharingCourseCode === activeCourse.code.toUpperCase()}
                     onClick={() => void handleShareCourseLink(activeCourse)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
-                    {copiedCourseCode === activeCourse.code.toUpperCase() ? (
+                    {sharingCourseCode === activeCourse.code.toUpperCase() ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" />
+                        <span>Sharing...</span>
+                      </>
+                    ) : copiedCourseCode === activeCourse.code.toUpperCase() ? (
                       <>
                         <Check className="w-3.5 h-3.5 text-emerald-500" />
                         <span className="text-emerald-600 dark:text-emerald-400">Course Link Copied</span>
@@ -706,6 +778,7 @@ export function LibraryView({
                     currentAvg: null,
                   };
                   const isCopied = copiedCourseCode === course.code.toUpperCase();
+                  const isSharing = sharingCourseCode === course.code.toUpperCase();
 
                   return (
                     <div
@@ -744,13 +817,19 @@ export function LibraryView({
 
                         <button
                           type="button"
+                          disabled={isSharing}
                           onClick={(e) => {
                             e.stopPropagation();
                             void handleShareCourseLink(course);
                           }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
                         >
-                          {isCopied ? (
+                          {isSharing ? (
+                            <>
+                              <Loader2 className="w-3 h-3 animate-spin text-blue-500" />
+                              <span>Sharing...</span>
+                            </>
+                          ) : isCopied ? (
                             <>
                               <Check className="w-3 h-3 text-emerald-500" />
                               <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
@@ -840,6 +919,21 @@ export function LibraryView({
                     >
                       <Plus className="w-4 h-4 shrink-0" />
                       <span>Upload Lecture Note</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sharingApp}
+                      onClick={() => void handleShareAppLink()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      {sharingApp ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-blue-500 shrink-0" />
+                      ) : copiedAppLink ? (
+                        <Check className="w-4 h-4 text-emerald-500 shrink-0" />
+                      ) : (
+                        <Share2 className="w-4 h-4 shrink-0" />
+                      )}
+                      <span>{copiedAppLink ? 'Link Copied' : 'Share Link'}</span>
                     </button>
                   </div>
                 </div>
@@ -1016,21 +1110,27 @@ export function LibraryView({
                           )}
                           <button
                             type="button"
+                            disabled={downloadingNoteId === note.id}
                             onClick={() => void handleDirectDownload(note)}
                             aria-label={`Download ${note.fileName}`}
                             title={isOfflineReady ? 'Download from offline device storage' : 'Download original'}
-                            className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                            className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
                           >
-                            <Download className="w-4 h-4" />
+                            {downloadingNoteId === note.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
+                            ) : (
+                              <Download className="w-4 h-4" />
+                            )}
                           </button>
                           <button
                             type="button"
+                            disabled={deletingNoteId === note.id}
                             onClick={() =>
                               setConfirmDeleteId((prev) => (prev === note.id ? null : note.id))
                             }
                             aria-label={`Delete ${note.title}`}
                             title="Delete note"
-                            className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                            className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -1048,25 +1148,40 @@ export function LibraryView({
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
+                              disabled={deletingNoteId === note.id}
                               onClick={() => setConfirmDeleteId(null)}
-                              className="px-2.5 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 cursor-pointer"
+                              className="px-2.5 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 disabled:opacity-50 cursor-pointer"
                             >
                               Cancel
                             </button>
                             <button
                               type="button"
+                              disabled={deletingNoteId === note.id}
                               onClick={() => {
-                                setConfirmDeleteId(null);
+                                if (deletingNoteId === note.id) return;
+                                setDeletingNoteId(note.id);
                                 setActionError(null);
-                                void Promise.resolve(onDeleteNote(note)).catch((err) => {
-                                  setActionError(
-                                    formatExactError(err) || 'Unable to delete this note right now.'
-                                  );
-                                });
+                                void Promise.resolve(onDeleteNote(note))
+                                  .then(() => {
+                                    setConfirmDeleteId(null);
+                                    onNotify?.(`Removed "${note.title}" from your vault.`, 'info');
+                                  })
+                                  .catch((err) => {
+                                    const message =
+                                      formatExactError(err) || 'Unable to delete this note right now.';
+                                    setActionError(message);
+                                    onNotify?.(message, 'error');
+                                  })
+                                  .finally(() => {
+                                    setDeletingNoteId((prev) => (prev === note.id ? null : prev));
+                                  });
                               }}
-                              className="px-2.5 py-1 text-xs rounded bg-red-600 text-white hover:bg-red-700 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                             >
-                              Remove
+                              {deletingNoteId === note.id && (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              )}
+                              <span>{deletingNoteId === note.id ? 'Removing...' : 'Remove'}</span>
                             </button>
                           </div>
                         </div>

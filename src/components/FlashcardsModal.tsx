@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Layers,
+  Loader2,
   Plus,
   RotateCw,
   Trash2,
@@ -62,6 +63,8 @@ export function FlashcardsModal({
   const [newFront, setNewFront] = useState('');
   const [newBack, setNewBack] = useState('');
   const [saving, setSaving] = useState(false);
+  const [ratingSubmitting, setRatingSubmitting] = useState(false);
+  const [deletingCardId, setDeletingCardId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
 
@@ -102,7 +105,8 @@ export function FlashcardsModal({
   const activeCard = queue[safeIndex];
 
   const handleRate = async (rating: FlashcardRating) => {
-    if (!activeCard) return;
+    if (!activeCard || ratingSubmitting) return;
+    setRatingSubmitting(true);
     setActionError(null);
     setFlipped(false);
     try {
@@ -114,6 +118,8 @@ export function FlashcardsModal({
       }
     } catch (err) {
       setActionError(formatExactError(err) || 'Unable to save flashcard review.');
+    } finally {
+      setRatingSubmitting(false);
     }
   };
 
@@ -174,11 +180,15 @@ export function FlashcardsModal({
   };
 
   const handleDeleteCard = async (card: Flashcard) => {
+    if (deletingCardId === card.id) return;
+    setDeletingCardId(card.id);
     setActionError(null);
     try {
       await onDeleteFlashcard(card);
     } catch (err) {
       setActionError(formatExactError(err) || 'Unable to delete flashcard.');
+    } finally {
+      setDeletingCardId((prev) => (prev === card.id ? null : prev));
     }
   };
 
@@ -397,8 +407,9 @@ export function FlashcardsModal({
                   <div className="grid grid-cols-3 gap-3">
                     <button
                       type="button"
+                      disabled={ratingSubmitting}
                       onClick={() => void handleRate('again')}
-                      className="p-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 hover:bg-red-100 dark:hover:bg-red-950/50 text-center cursor-pointer transition-colors"
+                      className="p-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 hover:bg-red-100 dark:hover:bg-red-950/50 disabled:opacity-50 disabled:cursor-not-allowed text-center cursor-pointer transition-colors"
                     >
                       <span className="block text-sm font-semibold text-red-700 dark:text-red-300">
                         Again (1)
@@ -410,8 +421,9 @@ export function FlashcardsModal({
 
                     <button
                       type="button"
+                      disabled={ratingSubmitting}
                       onClick={() => void handleRate('good')}
-                      className="p-3 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100 dark:hover:bg-blue-950/50 text-center cursor-pointer transition-colors"
+                      className="p-3 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100 dark:hover:bg-blue-950/50 disabled:opacity-50 disabled:cursor-not-allowed text-center cursor-pointer transition-colors"
                     >
                       <span className="block text-sm font-semibold text-blue-700 dark:text-blue-300">
                         Good (2)
@@ -423,8 +435,9 @@ export function FlashcardsModal({
 
                     <button
                       type="button"
+                      disabled={ratingSubmitting}
                       onClick={() => void handleRate('easy')}
-                      className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 text-center cursor-pointer transition-colors"
+                      className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 disabled:opacity-50 disabled:cursor-not-allowed text-center cursor-pointer transition-colors"
                     >
                       <span className="block text-sm font-semibold text-emerald-700 dark:text-emerald-300">
                         Easy (3)
@@ -569,11 +582,16 @@ export function FlashcardsModal({
                         </div>
                         <button
                           type="button"
+                          disabled={deletingCardId === card.id}
                           onClick={() => void handleDeleteCard(card)}
                           aria-label="Delete flashcard"
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer shrink-0"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shrink-0"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          {deletingCardId === card.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
                         </button>
                       </div>
                     );

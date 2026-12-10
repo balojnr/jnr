@@ -3,6 +3,7 @@ import {
   CalendarPlus,
   CheckCircle2,
   GraduationCap,
+  Loader2,
   Plus,
   Trash2,
   X,
@@ -78,6 +79,8 @@ export function CourseGradebookModal({
   const [dueDate, setDueDate] = useState('');
   const [targetGrade, setTargetGrade] = useState(85);
   const [saving, setSaving] = useState(false);
+  const [schedulingId, setSchedulingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [scheduledToast, setScheduledToast] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [scoreDrafts, setScoreDrafts] = useState<Record<string, string>>({});
@@ -242,15 +245,21 @@ export function CourseGradebookModal({
   };
 
   const handleDelete = async (item: CourseAssessment) => {
+    if (deletingId === item.id) return;
+    setDeletingId(item.id);
     setActionError(null);
     try {
       await onDeleteAssessment(item);
     } catch (err) {
       setActionError(formatExactError(err) || 'Unable to remove assessment.');
+    } finally {
+      setDeletingId((prev) => (prev === item.id ? null : prev));
     }
   };
 
   const handleSchedulePrep = async (item: CourseAssessment) => {
+    if (schedulingId === item.id) return;
+    setSchedulingId(item.id);
     setActionError(null);
     try {
       const targetDate = item.dueDate || getTodayDateKey();
@@ -267,6 +276,8 @@ export function CourseGradebookModal({
       window.setTimeout(() => setScheduledToast(null), 3000);
     } catch (err) {
       setActionError(formatExactError(err) || 'Unable to schedule prep in planner.');
+    } finally {
+      setSchedulingId((prev) => (prev === item.id ? null : prev));
     }
   };
 
@@ -601,22 +612,34 @@ export function CourseGradebookModal({
                     {!item.completed && (
                       <button
                         type="button"
+                        disabled={schedulingId === item.id}
                         onClick={() => void handleSchedulePrep(item)}
                         title="Add study prep block to Study Planner"
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                       >
-                        <CalendarPlus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                        <span className="hidden sm:inline">Plan Prep</span>
+                        {schedulingId === item.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" />
+                        ) : (
+                          <CalendarPlus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                        )}
+                        <span className="hidden sm:inline">
+                          {schedulingId === item.id ? 'Planning...' : 'Plan Prep'}
+                        </span>
                       </button>
                     )}
 
                     <button
                       type="button"
+                      disabled={deletingId === item.id}
                       onClick={() => void handleDelete(item)}
                       aria-label={`Delete ${item.title}`}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      {deletingId === item.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
                     </button>
                   </div>
                 </div>

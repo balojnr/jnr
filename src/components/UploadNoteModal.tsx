@@ -127,7 +127,11 @@ export function UploadNoteModal({
         const ext = candidate.name.split('.').pop()?.toLowerCase() || '';
         if (isLegacyPptFile(candidate)) {
           rejectedMsg = LEGACY_PPT_ERROR;
-        } else if (ALLOWED_EXTENSIONS.has(ext) && candidate.size <= VAULT_LIMITS.MAX_FILE_BYTES) {
+        } else if (
+          ALLOWED_EXTENSIONS.has(ext) &&
+          candidate.size > 0 &&
+          candidate.size <= VAULT_LIMITS.MAX_FILE_BYTES
+        ) {
           rescued.push(candidate);
         } else if (!rejectedMsg) {
           rejectedMsg =
@@ -156,6 +160,7 @@ export function UploadNoteModal({
       'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['.pptx'],
       'text/plain': ['.txt', '.md', '.csv'],
       'text/markdown': ['.md'],
+      'text/csv': ['.csv'],
       'image/png': ['.png'],
       'image/jpeg': ['.jpg', '.jpeg'],
       'image/webp': ['.webp'],
@@ -487,7 +492,13 @@ export function UploadNoteModal({
                     : 'border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-400 dark:hover:border-slate-600'
                 }`}
               >
-                <input {...getInputProps()} disabled={publishing} />
+                <input
+                  {...getInputProps({
+                    accept:
+                      '.pdf,.docx,.pptx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain,text/markdown,text/csv,image/png,image/jpeg,image/webp',
+                  })}
+                  disabled={publishing}
+                />
                 <div className="mx-auto w-10 h-10 rounded-lg bg-blue-600/10 border border-blue-600/20 flex items-center justify-center mb-2.5">
                   <Upload className="w-5 h-5 text-blue-600 dark:text-blue-400" />
                 </div>

@@ -1350,4 +1350,60 @@ export async function streamStudyChat(
   }
 }
 
+export type FeedbackCategory = 'Bug Report' | 'Feature Request' | 'Study Content' | 'General';
+
+export interface SubmitFeedbackInput {
+  uid: string;
+  email?: string | null;
+  category: FeedbackCategory;
+  message: string;
+  courseDepartment?: string;
+  userAgent: string;
+  currentRoute: string;
+}
+
+export async function submitCloudFeedback(input: SubmitFeedbackInput): Promise<string> {
+  const safeUid = sanitizeId(input.uid);
+  const cleanMessage = input.message.trim().slice(0, 1000);
+  if (!cleanMessage) {
+    throw new Error('Please enter a feedback message before submitting.');
+  }
+
+  const feedbackId = sanitizeId(
+    `fb_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  );
+  const path = `feedback/${feedbackId}`;
+  const docPayload: Record<string, unknown> = {
+    uid: safeUid,
+    category: input.category,
+    message: cleanMessage,
+    userAgent: (input.userAgent || 'unknown').slice(0, 500),
+    currentRoute: (input.currentRoute || '/').slice(0, 200),
+    clientTimestampMs: Date.now(),
+    createdAt: serverTimestamp(),
+  };
+
+  const cleanEmail = input.email?.trim();
+  if (cleanEmail) {
+    docPayload.email = cleanEmail.slice(0, 320);
+  }
+
+  const cleanCourseDept = input.courseDepartment?.trim();
+  if (cleanCourseDept) {
+    docPayload.courseDepartment = cleanCourseDept.slice(0, 120);
+  }
+
+  try {
+    await withUploadTimeout(
+      setDoc(doc(requireFirestoreDb(), 'feedback', feedbackId), docPayload),
+      15_000,
+      'Submitting feedback'
+    );
+    return feedbackId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
 export type { CourseFolder };
+

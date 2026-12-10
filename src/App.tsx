@@ -11,8 +11,10 @@ import {
   HardDrive,
   Loader2,
   LogOut,
+  MessageSquarePlus,
   MessageSquareText,
   Moon,
+  Share2,
   Sparkles,
   Sun,
   Trash2,
@@ -50,6 +52,7 @@ import {
 } from './lib/localStore';
 import { blobToBase64String, processFileForUpload } from './lib/fileProcessor';
 import { decodeCourseShareToken } from './lib/shareCourse';
+import { getCanonicalAppShareUrl, handleShareLink } from './lib/shareUrl';
 import {
   createCloudAssessment,
   createCloudCourse,
@@ -138,6 +141,9 @@ const StudyPlannerView = lazy(() =>
 );
 const UploadNoteModal = lazy(() =>
   import('./components/UploadNoteModal').then((m) => ({ default: m.UploadNoteModal }))
+);
+const FeedbackContactModal = lazy(() =>
+  import('./components/FeedbackContactModal').then((m) => ({ default: m.FeedbackContactModal }))
 );
 
 type ActiveTab = 'library' | 'chat' | 'planner';
@@ -255,6 +261,10 @@ export default function App() {
   // Modals, Slide-Over Calculator & Shared Course Import
   const [calculatorOpen, setCalculatorOpen] = useState(false);
   const [calculatorMounted, setCalculatorMounted] = useState(false);
+  const [feedbackModalState, setFeedbackModalState] = useState<{
+    open: boolean;
+    initialTab: 'feedback' | 'contact';
+  }>({ open: false, initialTab: 'feedback' });
   const [chatDraftPrompt, setChatDraftPrompt] = useState<string | null>(null);
   const [guestPendingCounts, setGuestPendingCounts] = useState<{
     notes: number;
@@ -306,6 +316,7 @@ export default function App() {
   const [cachedQuantNoteIds, setCachedQuantNoteIds] = useState<Set<string>>(() => new Set());
   const [storageMenuOpen, setStorageMenuOpen] = useState(false);
   const [clearingOfflineCache, setClearingOfflineCache] = useState(false);
+  const [sharingAppLink, setSharingAppLink] = useState(false);
   const storageMenuRef = useRef<HTMLDivElement | null>(null);
   const [pendingCloudOps, setPendingCloudOps] = useState(0);
   const [snapshotSyncState, setSnapshotSyncState] = useState<'synced' | 'syncing' | 'offline'>(
@@ -428,6 +439,28 @@ export default function App() {
       setClearingOfflineCache(false);
     }
   }, [activeUserId, clearingOfflineCache, pushToast, refreshOfflineCacheState]);
+
+  const handleShareKlasVault = useCallback(async () => {
+    if (sharingAppLink) return;
+    setSharingAppLink(true);
+    try {
+      const result = await handleShareLink({
+        title: 'KlasVault',
+        text: 'Check out KlasVault — AI Study Vault for University Course Notes & Flashcards',
+        url: getCanonicalAppShareUrl(),
+      });
+      if (result.status === 'cancelled') return;
+      if (result.status === 'copied') {
+        pushToast('Link copied to clipboard!', 'success');
+      } else if (result.status === 'shared') {
+        pushToast('Shared KlasVault link!', 'success');
+      } else {
+        pushToast('Unable to copy link automatically.', 'error');
+      }
+    } finally {
+      setSharingAppLink(false);
+    }
+  }, [pushToast, sharingAppLink]);
 
   const updateCollectionMeta = useCallback(
     (key: string, hasPendingWrites: boolean, fromCache: boolean) => {
@@ -2514,6 +2547,17 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setFeedbackModalState({ open: true, initialTab: 'feedback' })}
+              aria-label="Send feedback or contact creator"
+              title="Feedback & Contact"
+              className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <MessageSquarePlus className="w-4 h-4 shrink-0" />
+              <span>Feedback</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 setCalculatorMounted(true);
                 setCalculatorOpen((open) => !open);
@@ -2615,6 +2659,20 @@ export default function App() {
                           ? 'Offline File Cache Empty'
                           : 'Clear Offline File Cache'}
                       </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={sharingAppLink}
+                      onClick={() => void handleShareKlasVault()}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                    >
+                      {sharingAppLink ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500 shrink-0" />
+                      ) : (
+                        <Share2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                      )}
+                      <span>{sharingAppLink ? 'Sharing...' : 'Share KlasVault Link'}</span>
                     </button>
 
                     <PWAInstallButton fullWidth />
@@ -2878,6 +2936,7 @@ export default function App() {
             onOpenGradebook={(courseCode) =>
               setGradebookModalState({ open: true, courseCode })
             }
+            onNotify={pushToast}
           />
         ) : (
           <Suspense
@@ -2931,6 +2990,7 @@ export default function App() {
                 onToggleTodo={handleToggleTodo}
                 onDeleteTodo={handleDeleteTodo}
                 onOpenNote={(note) => setReaderNote(note)}
+                onNotify={pushToast}
               />
             )}
           </Suspense>
@@ -2938,17 +2998,23 @@ export default function App() {
       </main>
 
       <footer className="border-t border-slate-200/70 dark:border-slate-800/70 px-4 sm:px-6 pt-4 pb-20 md:pb-5">
-        <div className="max-w-7xl mx-auto text-center">
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Built &amp; Founded by Bisola Balogun · McPherson University
-          </p>
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+          <span>KlasVault · McPherson University</span>
+          <span aria-hidden="true">·</span>
+          <button
+            type="button"
+            onClick={() => setFeedbackModalState({ open: true, initialTab: 'feedback' })}
+            className="text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer"
+          >
+            Feedback &amp; Contact
+          </button>
         </div>
       </footer>
 
       {/* Mobile Bottom Workspace Bar */}
       <nav
         aria-label="Mobile workspace tabs"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 grid grid-cols-3"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 grid grid-cols-4"
       >
         <button
           type="button"
@@ -2989,6 +3055,19 @@ export default function App() {
         >
           <CalendarClock className="w-4 h-4" />
           <span>Planner{todayPendingCount > 0 ? ` (${todayPendingCount})` : ''}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setFeedbackModalState({ open: true, initialTab: 'feedback' })}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+            feedbackModalState.open
+              ? 'text-blue-600 dark:text-blue-400'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <MessageSquarePlus className="w-4 h-4" />
+          <span>Feedback</span>
         </button>
       </nav>
 
@@ -3080,6 +3159,20 @@ export default function App() {
             onUpdateAssessment={handleUpdateAssessment}
             onDeleteAssessment={handleDeleteAssessment}
             onAddToPlanner={handleAddTodo}
+          />
+        )}
+
+        {feedbackModalState.open && (
+          <FeedbackContactModal
+            open={feedbackModalState.open}
+            initialTab={feedbackModalState.initialTab}
+            isCloudConnected={isCloudConnected}
+            userUid={user?.uid}
+            userEmail={user?.email}
+            activeWorkspaceTab={activeTab}
+            onClose={() => setFeedbackModalState((prev) => ({ ...prev, open: false }))}
+            onOpenAuth={handleOpenAuthModal}
+            onSuccessToast={(msg) => pushToast(msg, 'success')}
           />
         )}
       </Suspense>

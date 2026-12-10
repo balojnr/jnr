@@ -1,4 +1,5 @@
 import type { CourseFolder, LectureNote } from '../types/vault';
+import { getCanonicalPublicOrigin } from './shareUrl';
 
 export interface SharedCourseNotePayload {
   title: string;
@@ -205,7 +206,8 @@ export async function buildCourseShareUrl(
   courseNotes: LectureNote[]
 ): Promise<string> {
   const token = await encodeCourseShareToken(course, courseNotes);
-  const url = new URL(window.location.href);
+  const url = new URL(getCanonicalPublicOrigin());
+  url.pathname = '/';
   url.search = '';
   url.hash = '';
   url.searchParams.set('courseShare', token);

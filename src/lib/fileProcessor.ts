@@ -328,8 +328,11 @@ export async function processFileForUpload(
   const signal = options?.signal;
   checkAborted(signal);
 
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new Error('Selected item is not a readable file. Please pick a file from your device storage.');
+  }
   if (file.size <= 0) {
-    throw new Error(`"${file.name}" is empty (0 bytes).`);
+    throw new Error(`"${file.name || 'Selected file'}" is empty (0 bytes).`);
   }
   if (file.size > VAULT_LIMITS.MAX_FILE_BYTES) {
     const maxMb = Math.round(VAULT_LIMITS.MAX_FILE_BYTES / (1024 * 1024));
@@ -438,8 +441,8 @@ export async function processFileForUpload(
       };
     }
 
-    // Scanned / image-only PDF fallback: only attach binary if small enough for API route (< 3 MB)
-    if (file.size <= 3 * 1024 * 1024) {
+    // Scanned / image-only PDF fallback: keep base64 payload comfortably under Vercel's 4.5 MB limit
+    if (file.size <= 2.2 * 1024 * 1024) {
       const base64Data = await blobToBase64String(file, signal);
       return {
         file,

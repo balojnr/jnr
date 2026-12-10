@@ -20,6 +20,7 @@ export default async function handler(req, res) {
       res.end(
         JSON.stringify({
           error: error instanceof Error ? error.message : 'API initialization error.',
+          code: 'SERVER_INIT_ERROR',
         })
       );
     }

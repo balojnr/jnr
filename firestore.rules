@@ -31,6 +31,13 @@ service cloud.firestore {
       return isVerifiedSignedIn() && request.auth.uid == uid;
     }
 
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email_verified == true && request.auth.token.email == 'bisola.balogun20@gmail.com')
+      );
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -292,6 +299,30 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidFeedbackCategory(val) {
+      return val is string && (
+        val == 'Bug Report' || val == 'Feature Request' || val == 'Study Content' || val == 'General'
+      );
+    }
+
+    function isValidFeedback(data) {
+      return data.keys().hasAll(['uid', 'category', 'message', 'createdAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'category', 'message', 'courseDepartment',
+          'userAgent', 'currentRoute', 'clientTimestampMs', 'createdAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && (!('email' in data) || (data.email is string && data.email.size() <= 320))
+        && isValidFeedbackCategory(data.category)
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 1000
+        && (!('courseDepartment' in data) || (data.courseDepartment is string && data.courseDepartment.size() <= 120))
+        && (!('userAgent' in data) || (data.userAgent is string && data.userAgent.size() <= 500))
+        && (!('currentRoute' in data) || (data.currentRoute is string && data.currentRoute.size() <= 200))
+        && (!('clientTimestampMs' in data) || (data.clientTimestampMs is int && data.clientTimestampMs >= 0))
+        && data.createdAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection: /users/{userId} (Strict Per-User Isolation)
     // -------------------------------------------------------------------------
@@ -517,6 +548,20 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update, delete: if false;
       }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /feedback/{feedbackId} (Create by Auth Users, Admin Read/Delete)
+    // -------------------------------------------------------------------------
+    match /feedback/{feedbackId} {
+      allow get: if isValidId(feedbackId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(feedbackId)
+        && isSignedIn()
+        && isValidFeedback(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(feedbackId) && isAdmin();
     }
   }
 }

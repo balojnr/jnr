@@ -61,6 +61,7 @@ interface StudyPlannerViewProps {
   onToggleTodo: (todo: StudyTodoItem) => Promise<void> | void;
   onDeleteTodo: (todo: StudyTodoItem) => Promise<void> | void;
   onOpenNote: (note: LectureNote) => void;
+  onNotify?: (message: string, variant?: 'success' | 'info' | 'error') => void;
 }
 
 type PlannerFilter = 'today' | 'upcoming' | 'all' | 'completed';
@@ -99,6 +100,7 @@ export function StudyPlannerView({
   onToggleTodo,
   onDeleteTodo,
   onOpenNote,
+  onNotify,
 }: StudyPlannerViewProps) {
   const todayKey = getTodayDateKey();
 
@@ -116,6 +118,7 @@ export function StudyPlannerView({
   const [durationMinutes, setDurationMinutes] = useState(30);
   const [priority, setPriority] = useState<TodoPriority>('medium');
   const [savingTask, setSavingTask] = useState(false);
+  const [deletingTodoId, setDeletingTodoId] = useState<string | null>(null);
   const [taskError, setTaskError] = useState<string | null>(null);
 
   // AI Study Schedule Builder
@@ -269,8 +272,11 @@ export function StudyPlannerView({
       setTaskNotes('');
       setStartTime('');
       setSelectedNoteId('');
+      onNotify?.('Study task added to your schedule!', 'success');
     } catch (err) {
-      setTaskError(formatExactError(err) || 'Unable to save study task.');
+      const message = formatExactError(err) || 'Unable to save study task.';
+      setTaskError(message);
+      onNotify?.(message, 'error');
     } finally {
       setSavingTask(false);
     }
@@ -320,10 +326,18 @@ export function StudyPlannerView({
           }))
         );
         setFilter('upcoming');
+        onNotify?.(
+          `AI study schedule ready (${response.tasks.length} ${response.tasks.length === 1 ? 'task' : 'tasks'} added)!`,
+          'success'
+        );
+      } else {
+        onNotify?.('AI study schedule summary ready.', 'info');
       }
       setPlanSummary(response.planSummary);
     } catch (err) {
-      setPlanError(formatExactError(err) || 'Unable to generate study plan.');
+      const message = formatExactError(err) || 'Unable to generate study plan.';
+      setPlanError(message);
+      onNotify?.(message, 'error');
     } finally {
       setBuildingPlan(false);
     }
@@ -974,18 +988,33 @@ export function StudyPlannerView({
                               )}
                               <button
                                 type="button"
+                                disabled={deletingTodoId === item.id}
                                 onClick={() => {
+                                  if (deletingTodoId === item.id) return;
+                                  setDeletingTodoId(item.id);
                                   setTaskError(null);
-                                  void Promise.resolve(onDeleteTodo(item)).catch((err) => {
-                                    setTaskError(
-                                      formatExactError(err) || 'Unable to delete study task.'
-                                    );
-                                  });
+                                  void Promise.resolve(onDeleteTodo(item))
+                                    .then(() => {
+                                      onNotify?.('Study task removed.', 'info');
+                                    })
+                                    .catch((err) => {
+                                      const message =
+                                        formatExactError(err) || 'Unable to delete study task.';
+                                      setTaskError(message);
+                                      onNotify?.(message, 'error');
+                                    })
+                                    .finally(() => {
+                                      setDeletingTodoId((prev) => (prev === item.id ? null : prev));
+                                    });
                                 }}
                                 aria-label={`Delete ${item.title}`}
-                                className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                                className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                               >
-                                <Trash2 className="w-4 h-4" />
+                                {deletingTodoId === item.id ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-4 h-4" />
+                                )}
                               </button>
                             </div>
                           </div>

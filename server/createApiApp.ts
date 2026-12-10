@@ -206,48 +206,55 @@ async function runWithGeminiRetryAndFallback<T>(
   throw lastError;
 }
 
-function formatGeminiError(error: unknown): { status: number; message: string } {
+function formatGeminiError(error: unknown): { status: number; code: string; message: string } {
   const raw = error instanceof Error ? error.message : String(error);
   const lower = raw.toLowerCase();
 
   if (lower.includes('api_key_invalid') || lower.includes('api key not valid')) {
     return {
       status: 400,
+      code: 'API_KEY_INVALID',
       message: 'Invalid Gemini API key. Check Settings > Secrets.',
     };
   }
   if (lower.includes('400') || lower.includes('invalid_argument')) {
     return {
       status: 400,
+      code: 'INVALID_ARGUMENT',
       message: 'Unsupported request or file payload. Please try a smaller file or plain text.',
     };
   }
   if (lower.includes('permission_denied') || lower.includes('403')) {
     return {
       status: 403,
+      code: 'PERMISSION_DENIED',
       message: 'Gemini API permission denied. Please verify your API key in Settings > Secrets.',
     };
   }
   if (lower.includes('resource_exhausted') || lower.includes('429')) {
     return {
       status: 429,
+      code: 'RATE_LIMIT_EXCEEDED',
       message: 'Gemini API rate limit reached. Please try again in a few seconds.',
     };
   }
   if (lower.includes('503') || lower.includes('unavailable') || lower.includes('high demand')) {
     return {
       status: 503,
+      code: 'SERVICE_UNAVAILABLE',
       message: 'Gemini is temporarily experiencing high demand. Please retry in a moment.',
     };
   }
   if (lower.includes('not_found') || lower.includes('404')) {
     return {
       status: 404,
+      code: 'MODEL_NOT_FOUND',
       message: 'Requested Gemini model was not found.',
     };
   }
   return {
     status: 500,
+    code: 'INTERNAL_ERROR',
     message: raw || 'Unexpected server error while communicating with Gemini.',
   };
 }
@@ -1038,7 +1045,7 @@ export function createApiApp(): Express {
       });
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
@@ -1771,7 +1778,7 @@ export function createApiApp(): Express {
   });
 
   app.all('/api/*', (_req: Request, res: Response) => {
-    res.status(404).json({ error: 'API endpoint not found.' });
+    res.status(404).json({ error: 'API endpoint not found.', code: 'NOT_FOUND' });
   });
 
   app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
@@ -1783,15 +1790,17 @@ export function createApiApp(): Express {
     if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
       res.status(413).json({
         error: 'The uploaded files or attachments are too large for a single request. Try smaller files or fewer attachments at once.',
+        code: 'PAYLOAD_TOO_LARGE',
       });
       return;
     }
     if (errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
-      res.status(400).json({ error: 'Invalid JSON request payload.' });
+      res.status(400).json({ error: 'Invalid JSON request payload.', code: 'INVALID_JSON' });
       return;
     }
     res.status(errObj?.status || 500).json({
       error: errObj?.message || 'Unexpected server error.',
+      code: 'INTERNAL_SERVER_ERROR',
     });
   });
 

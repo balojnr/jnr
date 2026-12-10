@@ -203,6 +203,88 @@ test('API auth middleware rejects missing credentials with 401 and accepts expli
   assert.equal(guestReq.authUser?.isGuest, true);
 });
 
+test('verifyFirebaseIdToken validates RS256 signature, audience, issuer, and expiry without CJS/ESM deps', async () => {
+  const crypto = await import('node:crypto');
+  const { verifyFirebaseIdToken } = await import('../server/authMiddleware.ts');
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+
+  const signJwt = (header: Record<string, unknown>, payload: Record<string, unknown>) => {
+    const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(`${h}.${p}`);
+    signer.end();
+    const sig = signer.sign(privateKey).toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+
+  const now = 1_760_000_000;
+  const projectId = 'central-calling-b83d0';
+  const getCerts = async () => ({ kid_1: publicKey });
+
+  const validToken = signJwt(
+    { alg: 'RS256', kid: 'kid_1', typ: 'JWT' },
+    {
+      aud: projectId,
+      iss: `https://securetoken.google.com/${projectId}`,
+      sub: 'user_123',
+      email: 'student@example.edu',
+      email_verified: true,
+      iat: now - 60,
+      auth_time: now - 60,
+      exp: now + 3600,
+    }
+  );
+
+  const verified = await verifyFirebaseIdToken(validToken, projectId, {
+    nowSec: now,
+    getCerts,
+  });
+  assert.equal(verified.uid, 'user_123');
+  assert.equal(verified.email, 'student@example.edu');
+  assert.equal(verified.emailVerified, true);
+
+  await assert.rejects(
+    () => verifyFirebaseIdToken(`${validToken}x`, projectId, { nowSec: now, getCerts }),
+    /signature/i
+  );
+
+  const wrongAud = signJwt(
+    { alg: 'RS256', kid: 'kid_1' },
+    {
+      aud: 'other-project',
+      iss: `https://securetoken.google.com/other-project`,
+      sub: 'user_123',
+      iat: now - 60,
+      exp: now + 3600,
+    }
+  );
+  await assert.rejects(
+    () => verifyFirebaseIdToken(wrongAud, projectId, { nowSec: now, getCerts }),
+    /audience/i
+  );
+
+  const expired = signJwt(
+    { alg: 'RS256', kid: 'kid_1' },
+    {
+      aud: projectId,
+      iss: `https://securetoken.google.com/${projectId}`,
+      sub: 'user_123',
+      iat: now - 7200,
+      exp: now - 10,
+    }
+  );
+  await assert.rejects(
+    () => verifyFirebaseIdToken(expired, projectId, { nowSec: now, getCerts }),
+    /expired/i
+  );
+});
+
 test('Submission outbox enqueues durably, deduplicates attemptId, tracks errors, and clears on sync', async () => {
   const mem = new Map<string, string>();
   const prevWindow = (globalThis as { window?: unknown }).window;
