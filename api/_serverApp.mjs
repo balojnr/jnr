@@ -33,10 +33,15 @@ function buildThinkingConfig(model, preferredLevel) {
 }
 
 // server/authMiddleware.ts
-import { readFileSync } from "fs";
-import path from "path";
-import { getApp, getApps, initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
+import crypto from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+var FIREBASE_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+var CLOCK_SKEW_SECONDS = 300;
+var MIN_CACHE_TTL_MS = 6e4;
+var DEFAULT_CACHE_TTL_MS = 36e5;
+var cachedCertStore = null;
+var inflightCertFetch = null;
 function resolveServerFirebaseProjectId() {
   const fromEnv = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT;
   if (fromEnv && fromEnv.trim()) {
@@ -48,7 +53,9 @@ function resolveServerFirebaseProjectId() {
   ];
   if (typeof process.argv[1] === "string" && process.argv[1]) {
     candidatePaths.push(path.resolve(path.dirname(process.argv[1]), "firebase-applet-config.json"));
-    candidatePaths.push(path.resolve(path.dirname(process.argv[1]), "..", "firebase-applet-config.json"));
+    candidatePaths.push(
+      path.resolve(path.dirname(process.argv[1]), "..", "firebase-applet-config.json")
+    );
   }
   for (const configPath of candidatePaths) {
     try {
@@ -62,17 +69,111 @@ function resolveServerFirebaseProjectId() {
   }
   return void 0;
 }
-var cachedAdminApp = null;
-function getFirebaseAdminApp() {
-  if (cachedAdminApp) return cachedAdminApp;
-  const projectId = resolveServerFirebaseProjectId();
-  if (!projectId) return null;
-  if (getApps().length > 0) {
-    cachedAdminApp = getApp();
-    return cachedAdminApp;
+function parseCacheMaxAgeMs(cacheControlHeader) {
+  if (!cacheControlHeader) return DEFAULT_CACHE_TTL_MS;
+  const match = /max-age=(\d+)/i.exec(cacheControlHeader);
+  if (!match) return DEFAULT_CACHE_TTL_MS;
+  const seconds = Number(match[1]);
+  if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_CACHE_TTL_MS;
+  return Math.max(MIN_CACHE_TTL_MS, seconds * 1e3);
+}
+async function fetchGoogleFirebaseCerts(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedCertStore && now < cachedCertStore.expiresAtMs) {
+    return cachedCertStore.certs;
   }
-  cachedAdminApp = initializeApp({ projectId });
-  return cachedAdminApp;
+  if (inflightCertFetch) {
+    return inflightCertFetch;
+  }
+  inflightCertFetch = (async () => {
+    try {
+      const response = await fetch(FIREBASE_CERTS_URL, {
+        headers: { Accept: "application/json" }
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to fetch Firebase public keys (${response.status}).`);
+      }
+      const certs = await response.json();
+      if (!certs || typeof certs !== "object" || Object.keys(certs).length === 0) {
+        throw new Error("Firebase public key response was empty.");
+      }
+      const ttlMs = parseCacheMaxAgeMs(response.headers.get("cache-control"));
+      const fetchedAtMs = Date.now();
+      cachedCertStore = {
+        certs,
+        fetchedAtMs,
+        expiresAtMs: fetchedAtMs + ttlMs
+      };
+      return certs;
+    } finally {
+      inflightCertFetch = null;
+    }
+  })();
+  return inflightCertFetch;
+}
+function decodeBase64UrlJson(segment) {
+  const json = Buffer.from(segment, "base64url").toString("utf8");
+  return JSON.parse(json);
+}
+async function verifyFirebaseIdToken(idToken, expectedProjectId, options) {
+  const parts = idToken.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Malformed Firebase ID token.");
+  }
+  const [encodedHeader, encodedPayload, encodedSignature] = parts;
+  if (!encodedHeader || !encodedPayload || !encodedSignature) {
+    throw new Error("Malformed Firebase ID token segments.");
+  }
+  const header = decodeBase64UrlJson(encodedHeader);
+  if (header.alg !== "RS256") {
+    throw new Error("Unsupported Firebase ID token algorithm.");
+  }
+  if (typeof header.kid !== "string" || !header.kid) {
+    throw new Error("Firebase ID token missing key ID.");
+  }
+  const payload = decodeBase64UrlJson(encodedPayload);
+  const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1e3);
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
+    throw new Error("Firebase ID token expired.");
+  }
+  if (typeof payload.iat !== "number" || payload.iat > nowSec + CLOCK_SKEW_SECONDS) {
+    throw new Error("Firebase ID token issued-at timestamp is invalid.");
+  }
+  if (payload.auth_time !== void 0 && (typeof payload.auth_time !== "number" || payload.auth_time > nowSec + CLOCK_SKEW_SECONDS)) {
+    throw new Error("Firebase ID token auth_time is invalid.");
+  }
+  if (typeof payload.sub !== "string" || payload.sub.length === 0 || payload.sub.length > 128) {
+    throw new Error("Firebase ID token subject (uid) is invalid.");
+  }
+  if (payload.aud !== expectedProjectId) {
+    throw new Error("Firebase ID token audience mismatch.");
+  }
+  if (payload.iss !== `https://securetoken.google.com/${expectedProjectId}`) {
+    throw new Error("Firebase ID token issuer mismatch.");
+  }
+  const getCerts = options?.getCerts ?? fetchGoogleFirebaseCerts;
+  let certs = await getCerts(false);
+  let pem = certs[header.kid];
+  if (!pem) {
+    certs = await getCerts(true);
+    pem = certs[header.kid];
+  }
+  if (typeof pem !== "string" || !pem.trim()) {
+    throw new Error("Unable to find matching Firebase signing certificate.");
+  }
+  const signingInput = Buffer.from(`${encodedHeader}.${encodedPayload}`, "utf8");
+  const signature = Buffer.from(encodedSignature, "base64url");
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(signingInput);
+  verifier.end();
+  if (!verifier.verify(pem, signature)) {
+    throw new Error("Firebase ID token signature verification failed.");
+  }
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === "string" ? payload.email : void 0,
+    emailVerified: Boolean(payload.email_verified)
+  };
 }
 async function verifyApiAuthMiddleware(req, res, next) {
   const authReq = req;
@@ -80,27 +181,34 @@ async function verifyApiAuthMiddleware(req, res, next) {
   if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
     const idToken = authHeader.slice(7).trim();
     if (!idToken) {
-      res.status(401).json({ error: "Missing authentication token. Please sign in again." });
+      res.status(401).json({
+        error: "Missing authentication token. Please sign in again.",
+        code: "MISSING_AUTH_TOKEN"
+      });
       return;
     }
-    const adminApp = getFirebaseAdminApp();
-    if (!adminApp) {
-      res.status(500).json({ error: "Firebase project ID is not configured on the server." });
+    const projectId = resolveServerFirebaseProjectId();
+    if (!projectId) {
+      res.status(500).json({
+        error: "Firebase project ID is not configured on the server.",
+        code: "FIREBASE_PROJECT_NOT_CONFIGURED"
+      });
       return;
     }
     try {
-      const decoded = await getAuth(adminApp).verifyIdToken(idToken);
+      const decoded = await verifyFirebaseIdToken(idToken, projectId);
       authReq.authUser = {
         uid: decoded.uid,
-        email: typeof decoded.email === "string" ? decoded.email : void 0,
-        emailVerified: Boolean(decoded.email_verified),
+        email: decoded.email,
+        emailVerified: decoded.emailVerified,
         isGuest: false
       };
       next();
       return;
     } catch {
       res.status(401).json({
-        error: "Your sign-in session expired or is invalid. Please sign in again."
+        error: "Your sign-in session expired or is invalid. Please sign in again.",
+        code: "INVALID_AUTH_TOKEN"
       });
       return;
     }
@@ -116,7 +224,8 @@ async function verifyApiAuthMiddleware(req, res, next) {
     return;
   }
   res.status(401).json({
-    error: "Authentication required. Sign in or switch to Demo / Guest Mode."
+    error: "Authentication required. Sign in or switch to Demo / Guest Mode.",
+    code: "UNAUTHORIZED"
   });
 }
 
@@ -243,8 +352,8 @@ function createSubmissionRateLimiter() {
 }
 
 // server/submissions.ts
-import crypto from "crypto";
-var EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString("hex");
+import crypto2 from "crypto";
+var EPHEMERAL_FALLBACK_SECRET = crypto2.randomBytes(32).toString("hex");
 var QUIZ_TOKEN_TTL_MS = 6 * 60 * 60 * 1e3;
 var RECEIPT_CACHE_TTL_MS = 24 * 60 * 60 * 1e3;
 var RECEIPT_CACHE_MAX_ENTRIES = 5e4;
@@ -291,13 +400,13 @@ function resolveSecret(customSecret) {
   return EPHEMERAL_FALLBACK_SECRET;
 }
 function hmacSignBase64Url(data, secret) {
-  return crypto.createHmac("sha256", secret).update(data).digest("base64url");
+  return crypto2.createHmac("sha256", secret).update(data).digest("base64url");
 }
 function timingSafeEqualStr(a, b) {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  return crypto2.timingSafeEqual(bufA, bufB);
 }
 function signQuizAnswerKey(input, customSecret) {
   const secret = resolveSecret(customSecret);
@@ -1014,7 +1123,7 @@ ${joinedSlides}` : header;
 
 // server/createApiApp.ts
 function getGenAIClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY is not configured in server environment.");
   }
@@ -1116,44 +1225,58 @@ async function runWithGeminiRetryAndFallback(operation, onRetryStatus, modelChai
 function formatGeminiError(error) {
   const raw = error instanceof Error ? error.message : String(error);
   const lower = raw.toLowerCase();
+  if (lower.includes("gemini_api_key is not configured")) {
+    return {
+      status: 503,
+      code: "GEMINI_API_KEY_MISSING",
+      message: "GEMINI_API_KEY is not configured in server environment. Add GEMINI_API_KEY in Vercel Settings -> Environment Variables (then redeploy) or in AI Studio Settings -> Secrets."
+    };
+  }
   if (lower.includes("api_key_invalid") || lower.includes("api key not valid")) {
     return {
       status: 400,
+      code: "API_KEY_INVALID",
       message: "Invalid Gemini API key. Check Settings > Secrets."
     };
   }
   if (lower.includes("400") || lower.includes("invalid_argument")) {
     return {
       status: 400,
+      code: "INVALID_ARGUMENT",
       message: "Unsupported request or file payload. Please try a smaller file or plain text."
     };
   }
   if (lower.includes("permission_denied") || lower.includes("403")) {
     return {
       status: 403,
+      code: "PERMISSION_DENIED",
       message: "Gemini API permission denied. Please verify your API key in Settings > Secrets."
     };
   }
   if (lower.includes("resource_exhausted") || lower.includes("429")) {
     return {
       status: 429,
+      code: "RATE_LIMIT_EXCEEDED",
       message: "Gemini API rate limit reached. Please try again in a few seconds."
     };
   }
   if (lower.includes("503") || lower.includes("unavailable") || lower.includes("high demand")) {
     return {
       status: 503,
+      code: "SERVICE_UNAVAILABLE",
       message: "Gemini is temporarily experiencing high demand. Please retry in a moment."
     };
   }
   if (lower.includes("not_found") || lower.includes("404")) {
     return {
       status: 404,
+      code: "MODEL_NOT_FOUND",
       message: "Requested Gemini model was not found."
     };
   }
   return {
     status: 500,
+    code: "INTERNAL_ERROR",
     message: raw || "Unexpected server error while communicating with Gemini."
   };
 }
@@ -1651,6 +1774,7 @@ function createApiApp() {
     const mem = process.memoryUsage();
     res.json({
       ok: true,
+      aiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
       uptimeSec: Math.round(process.uptime()),
       heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024))
     });
@@ -1792,7 +1916,7 @@ function createApiApp() {
       });
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
   app.post("/api/quiz", async (req, res) => {
@@ -1873,7 +1997,7 @@ function createApiApp() {
       res.json({ questions, quizToken });
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
   app.post("/api/submissions", submissionRateLimiter, (req, res) => {
@@ -2042,7 +2166,7 @@ function createApiApp() {
       res.json(parsed);
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
   app.post("/api/solve-math", async (req, res) => {
@@ -2155,7 +2279,7 @@ function createApiApp() {
       res.json(parsed);
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
   app.post("/api/study-plan", async (req, res) => {
@@ -2262,7 +2386,7 @@ function createApiApp() {
       });
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
   app.post("/api/chat", async (req, res) => {
@@ -2370,9 +2494,9 @@ function createApiApp() {
     } catch (error) {
       const formatted = formatGeminiError(error);
       if (!res.headersSent) {
-        res.status(formatted.status).json({ error: formatted.message });
+        res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
       } else if (!res.writableEnded && !res.destroyed) {
-        res.write(`data: ${JSON.stringify({ error: formatted.message })}
+        res.write(`data: ${JSON.stringify({ error: formatted.message, code: formatted.code })}
 
 `);
         res.end();
@@ -2380,7 +2504,7 @@ function createApiApp() {
     }
   });
   app.all("/api/*", (_req, res) => {
-    res.status(404).json({ error: "API endpoint not found." });
+    res.status(404).json({ error: "API endpoint not found.", code: "NOT_FOUND" });
   });
   app.use("/api", (err, _req, res, next) => {
     if (res.headersSent) {
@@ -2390,16 +2514,18 @@ function createApiApp() {
     const errObj = err;
     if (errObj?.type === "entity.too.large" || errObj?.status === 413) {
       res.status(413).json({
-        error: "The uploaded files or attachments are too large for a single request. Try smaller files or fewer attachments at once."
+        error: "The uploaded files or attachments are too large for a single request. Try smaller files or fewer attachments at once.",
+        code: "PAYLOAD_TOO_LARGE"
       });
       return;
     }
     if (errObj?.type === "entity.parse.failed" || errObj?.status === 400) {
-      res.status(400).json({ error: "Invalid JSON request payload." });
+      res.status(400).json({ error: "Invalid JSON request payload.", code: "INVALID_JSON" });
       return;
     }
     res.status(errObj?.status || 500).json({
-      error: errObj?.message || "Unexpected server error."
+      error: errObj?.message || "Unexpected server error.",
+      code: "INTERNAL_SERVER_ERROR"
     });
   });
   return app;

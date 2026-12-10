@@ -1,22 +1,38 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bell,
+  BellRing,
   BookOpen,
   Calendar,
+  CalendarPlus,
   CheckCircle2,
   Circle,
   Clock,
+  ExternalLink,
   Loader2,
   Pause,
   Play,
   Plus,
   RotateCcw,
+  Smartphone,
   Sparkles,
   Sun,
   Sunrise,
   Sunset,
   Trash2,
 } from 'lucide-react';
+import {
+  buildGoogleCalendarEventUrl,
+  syncStudyTasksToPhoneCalendar,
+} from '../lib/calendarSync';
 import { formatExactError } from '../lib/firebase';
+import {
+  getPhoneAlertPermission,
+  playStudyAlarmChime,
+  requestPhoneAlertPermission,
+  showPhoneStudyNotification,
+  type PhoneAlertPermission,
+} from '../lib/studyAlarm';
 import { generateStudyPlanViaApi } from '../lib/vaultService';
 import {
   getTodayDateKey,
@@ -134,12 +150,22 @@ export function StudyPlannerView({
   const [planSummary, setPlanSummary] = useState<string | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
 
-  // Lightweight Focus Timer
+  // Lightweight Focus Timer & Phone Study Alarms
   const [focusPresetMin, setFocusPresetMin] = useState(25);
   const [secondsLeft, setSecondsLeft] = useState(25 * 60);
   const [timerRunning, setTimerRunning] = useState(false);
+  const [timerFinished, setTimerFinished] = useState(false);
   const [focusedTaskTitle, setFocusedTaskTitle] = useState<string | null>(null);
   const focusCardRef = useRef<HTMLDivElement | null>(null);
+
+  const [alertPermission, setAlertPermission] = useState<PhoneAlertPermission>(() =>
+    getPhoneAlertPermission()
+  );
+  const [syncingPhoneCalendar, setSyncingPhoneCalendar] = useState(false);
+  const [syncingTaskId, setSyncingTaskId] = useState<string | null>(null);
+  const [expandedSyncTodoId, setExpandedSyncTodoId] = useState<string | null>(null);
+  const [ringingTask, setRingingTask] = useState<StudyTodoItem | null>(null);
+  const firedAlarmKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!timerRunning) return;
@@ -147,19 +173,128 @@ export function StudyPlannerView({
       setSecondsLeft((prev) => {
         if (prev <= 1) {
           setTimerRunning(false);
+          setTimerFinished(true);
+          playStudyAlarmChime();
+          const label = focusedTaskTitle || `${focusPresetMin}-minute study block`;
+          void showPhoneStudyNotification(
+            'Study Timer Complete',
+            `Time is up for: ${label}`
+          );
+          onNotify?.(`Study timer complete: ${label}`, 'success');
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [timerRunning]);
+  }, [timerRunning, focusedTaskTitle, focusPresetMin, onNotify]);
+
+  useEffect(() => {
+    const checkDueStudyAlarms = () => {
+      const now = new Date();
+      const nowDateKey = getTodayDateKey(now);
+      const nowTime = `${String(now.getHours()).padStart(2, '0')}:${String(
+        now.getMinutes()
+      ).padStart(2, '0')}`;
+
+      for (const item of todos) {
+        if (item.completed || !item.startTime) continue;
+        if (item.scheduledDate !== nowDateKey) continue;
+        if (item.startTime.trim() !== nowTime) continue;
+
+        const dedupeKey = `klasvault_alarm:${item.id}:${nowDateKey}:${nowTime}`;
+        if (firedAlarmKeysRef.current.has(dedupeKey)) continue;
+        try {
+          if (window.localStorage.getItem(dedupeKey) === '1') {
+            firedAlarmKeysRef.current.add(dedupeKey);
+            continue;
+          }
+          window.localStorage.setItem(dedupeKey, '1');
+        } catch {
+          // Ignore storage unavailability
+        }
+        firedAlarmKeysRef.current.add(dedupeKey);
+
+        setRingingTask(item);
+        playStudyAlarmChime();
+        const label = item.courseCode ? `[${item.courseCode}] ${item.title}` : item.title;
+        void showPhoneStudyNotification(
+          'KlasVault Study Alarm',
+          `${label} (${item.durationMinutes} min)`
+        );
+        onNotify?.(`Study alarm: ${label}`, 'info');
+      }
+    };
+
+    checkDueStudyAlarms();
+    const intervalId = window.setInterval(checkDueStudyAlarms, 15_000);
+    return () => window.clearInterval(intervalId);
+  }, [todos, onNotify]);
 
   const setTimerDuration = (mins: number, taskTitle?: string) => {
     setTimerRunning(false);
+    setTimerFinished(false);
     setFocusPresetMin(mins);
     setSecondsLeft(mins * 60);
     if (taskTitle) setFocusedTaskTitle(taskTitle);
+  };
+
+  const handleEnablePhoneAlerts = async () => {
+    const perm = await requestPhoneAlertPermission();
+    setAlertPermission(perm);
+    if (perm === 'granted') {
+      playStudyAlarmChime();
+      await showPhoneStudyNotification(
+        'KlasVault Phone Alerts Active',
+        'Study timer & scheduled task alarms will notify and chime on this device.'
+      );
+      onNotify?.('Phone study alerts enabled!', 'success');
+    } else if (perm === 'denied') {
+      onNotify?.(
+        'Browser notifications are blocked. Use "Sync to Phone (.ics)" or enable notifications in your browser settings.',
+        'info'
+      );
+    } else if (perm === 'unsupported') {
+      onNotify?.(
+        'In-browser notifications are unavailable here—use "Sync to Phone (.ics)" to ring via your phone Calendar.',
+        'info'
+      );
+    }
+  };
+
+  const handleSyncTasksToPhone = async (
+    tasksToSync: StudyTodoItem[],
+    singleTaskId?: string
+  ) => {
+    if (tasksToSync.length === 0) {
+      onNotify?.('Add at least one pending study task to sync to your phone.', 'info');
+      return;
+    }
+    if (singleTaskId) setSyncingTaskId(singleTaskId);
+    else setSyncingPhoneCalendar(true);
+    try {
+      const outcome = await syncStudyTasksToPhoneCalendar(tasksToSync, {
+        fileName: singleTaskId
+          ? `klasvault-alarm-${tasksToSync[0]?.scheduledDate || todayKey}.ics`
+          : `klasvault-study-schedule-${todayKey}.ics`,
+      });
+      onNotify?.(
+        outcome === 'shared'
+          ? 'Open the shared calendar file to save study alarms on your phone.'
+          : 'Calendar alarm file ready! Open it to add 15-min & start-time alarms to your phone.',
+        'success'
+      );
+      setExpandedSyncTodoId(null);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      onNotify?.(
+        formatExactError(err) || 'Unable to export study alarm file.',
+        'error'
+      );
+    } finally {
+      if (singleTaskId) setSyncingTaskId(null);
+      else setSyncingPhoneCalendar(false);
+    }
   };
 
   const courseColorMap = useMemo(
@@ -424,18 +559,34 @@ export function StudyPlannerView({
           </div>
 
           <div className="flex items-center justify-between gap-4 pt-1">
-            <span className="text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-              {formatTimerSeconds(secondsLeft)}
-            </span>
+            <div>
+              <span className="text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100 block">
+                {formatTimerSeconds(secondsLeft)}
+              </span>
+              {timerFinished && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                  <BellRing className="w-3 h-3" />
+                  <span>Session complete!</span>
+                </span>
+              )}
+            </div>
 
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setTimerRunning((r) => !r)}
+                onClick={() => {
+                  setTimerFinished(false);
+                  if (secondsLeft === 0) {
+                    setSecondsLeft(focusPresetMin * 60);
+                    setTimerRunning(true);
+                  } else {
+                    setTimerRunning((r) => !r);
+                  }
+                }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
               >
                 {timerRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                <span>{timerRunning ? 'Pause' : 'Start'}</span>
+                <span>{timerRunning ? 'Pause' : secondsLeft === 0 ? 'Restart' : 'Start'}</span>
               </button>
               <button
                 type="button"
@@ -773,7 +924,7 @@ export function StudyPlannerView({
         <section className="lg:col-span-8 space-y-4">
           {/* Filter Tabs */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+            <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800 overflow-x-auto max-w-full">
               {(
                 [
                   { id: 'today', label: 'Today' },
@@ -813,6 +964,95 @@ export function StudyPlannerView({
               </select>
             )}
           </div>
+
+          {/* Direct Phone Alarm & Calendar Sync Bar */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-blue-600/10 border border-blue-600/20 flex items-center justify-center shrink-0 mt-0.5 sm:mt-0">
+                <Smartphone className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              </div>
+              <div className="min-w-0">
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 block">
+                  Sync Study Alarms to Phone
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                  Export to Apple or Google Calendar so reminders ring on your phone even when KlasVault is closed.
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleEnablePhoneAlerts()}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                  alertPermission === 'granted'
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {alertPermission === 'granted' ? (
+                  <BellRing className="w-3.5 h-3.5" />
+                ) : (
+                  <Bell className="w-3.5 h-3.5" />
+                )}
+                <span>{alertPermission === 'granted' ? 'Phone Alerts On' : 'Enable Alerts'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={syncingPhoneCalendar || stats.totalPending === 0}
+                onClick={() => {
+                  const pendingUpcoming = todos.filter((t) => !t.completed);
+                  void handleSyncTasksToPhone(pendingUpcoming);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {syncingPhoneCalendar ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <CalendarPlus className="w-3.5 h-3.5" />
+                )}
+                <span>Sync Schedule (.ics)</span>
+              </button>
+            </div>
+          </div>
+
+          {ringingTask && (
+            <div
+              role="alert"
+              className="px-4 py-3 rounded-xl border border-blue-500/40 bg-blue-50 dark:bg-blue-950/50 text-xs text-blue-900 dark:text-blue-100 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <BellRing className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 animate-pulse" />
+                <span className="font-semibold">
+                  Study Alarm: {ringingTask.courseCode ? `[${ringingTask.courseCode}] ` : ''}
+                  {ringingTask.title}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTimerDuration(Math.max(5, ringingTask.durationMinutes), ringingTask.title);
+                    setTimerRunning(true);
+                    setRingingTask(null);
+                    focusCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  }}
+                  className="px-2.5 py-1 rounded-md bg-blue-600 text-white font-semibold hover:bg-blue-700 cursor-pointer"
+                >
+                  Start Focus Timer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRingingTask(null)}
+                  className="px-2 py-1 rounded-md border border-blue-300 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
 
           {taskError && (
             <div
@@ -881,142 +1121,194 @@ export function StudyPlannerView({
                         return (
                           <div
                             key={item.id}
-                            className="p-4 flex items-start justify-between gap-3 hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors"
+                            className="p-4 hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors space-y-2.5"
                           >
-                            <div className="flex items-start gap-3 min-w-0 flex-1">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setTaskError(null);
-                                  void Promise.resolve(onToggleTodo(item)).catch((err) => {
-                                    setTaskError(
-                                      formatExactError(err) || 'Unable to update study task.'
-                                    );
-                                  });
-                                }}
-                                aria-label={
-                                  item.completed
-                                    ? `Mark ${item.title} incomplete`
-                                    : `Mark ${item.title} complete`
-                                }
-                                className="mt-0.5 text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 cursor-pointer shrink-0"
-                              >
-                                {item.completed ? (
-                                  <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-                                ) : (
-                                  <Circle className="w-5 h-5" />
-                                )}
-                              </button>
-
-                              <div className="min-w-0 flex-1 space-y-1.5">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span
-                                    className={`text-sm font-medium ${
-                                      item.completed
-                                        ? 'line-through text-slate-400 dark:text-slate-500'
-                                        : 'text-slate-900 dark:text-slate-100'
-                                    }`}
-                                  >
-                                    {item.title}
-                                  </span>
-                                  <span
-                                    className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase ${PRIORITY_STYLES[item.priority]}`}
-                                  >
-                                    {item.priority}
-                                  </span>
-                                </div>
-
-                                {item.notes && (
-                                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                                    {item.notes}
-                                  </p>
-                                )}
-
-                                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                                  {item.courseCode && (
-                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold">
-                                      <span
-                                        className="w-1.5 h-1.5 rounded-xs"
-                                        style={{ backgroundColor: courseColor || '#2563EB' }}
-                                      />
-                                      <span>{item.courseCode}</span>
-                                    </span>
-                                  )}
-                                  <span>{item.scheduledDate}</span>
-                                  {!item.completed && item.scheduledDate < todayKey && (
-                                    <span className="font-sans font-semibold text-amber-600 dark:text-amber-400">
-                                      · Overdue
-                                    </span>
-                                  )}
-                                  {item.startTime && <span>· {item.startTime}</span>}
-                                  <span>· {item.durationMinutes} min</span>
-
-                                  {linkedNote && (
-                                    <button
-                                      type="button"
-                                      onClick={() => onOpenNote(linkedNote)}
-                                      className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-sans font-medium cursor-pointer"
-                                    >
-                                      <BookOpen className="w-3 h-3" />
-                                      <span>Open {linkedNote.title}</span>
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="flex items-center gap-1 shrink-0">
-                              {!item.completed && (
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-start gap-3 min-w-0 flex-1">
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setTimerDuration(
-                                      Math.max(5, item.durationMinutes),
-                                      item.title
-                                    );
-                                    setTimerRunning(true);
-                                    focusCardRef.current?.scrollIntoView({
-                                      behavior: 'smooth',
-                                      block: 'nearest',
+                                    setTaskError(null);
+                                    void Promise.resolve(onToggleTodo(item)).catch((err) => {
+                                      setTaskError(
+                                        formatExactError(err) || 'Unable to update study task.'
+                                      );
                                     });
                                   }}
-                                  title="Start focus timer for this task"
-                                  className="px-2.5 py-1 rounded-md text-[11px] font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                  aria-label={
+                                    item.completed
+                                      ? `Mark ${item.title} incomplete`
+                                      : `Mark ${item.title} complete`
+                                  }
+                                  className="mt-0.5 text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 cursor-pointer shrink-0"
                                 >
-                                  Focus
+                                  {item.completed ? (
+                                    <CheckCircle2 className="w-5 h-5 text-emerald-500" />
+                                  ) : (
+                                    <Circle className="w-5 h-5" />
+                                  )}
                                 </button>
-                              )}
-                              <button
-                                type="button"
-                                disabled={deletingTodoId === item.id}
-                                onClick={() => {
-                                  if (deletingTodoId === item.id) return;
-                                  setDeletingTodoId(item.id);
-                                  setTaskError(null);
-                                  void Promise.resolve(onDeleteTodo(item))
-                                    .then(() => {
-                                      onNotify?.('Study task removed.', 'info');
-                                    })
-                                    .catch((err) => {
-                                      const message =
-                                        formatExactError(err) || 'Unable to delete study task.';
-                                      setTaskError(message);
-                                      onNotify?.(message, 'error');
-                                    })
-                                    .finally(() => {
-                                      setDeletingTodoId((prev) => (prev === item.id ? null : prev));
-                                    });
-                                }}
-                                aria-label={`Delete ${item.title}`}
-                                className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-                              >
-                                {deletingTodoId === item.id ? (
-                                  <Loader2 className="w-4 h-4 animate-spin" />
-                                ) : (
-                                  <Trash2 className="w-4 h-4" />
+
+                                <div className="min-w-0 flex-1 space-y-1.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      className={`text-sm font-medium ${
+                                        item.completed
+                                          ? 'line-through text-slate-400 dark:text-slate-500'
+                                          : 'text-slate-900 dark:text-slate-100'
+                                      }`}
+                                    >
+                                      {item.title}
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase ${PRIORITY_STYLES[item.priority]}`}
+                                    >
+                                      {item.priority}
+                                    </span>
+                                  </div>
+
+                                  {item.notes && (
+                                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                                      {item.notes}
+                                    </p>
+                                  )}
+
+                                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                                    {item.courseCode && (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold">
+                                        <span
+                                          className="w-1.5 h-1.5 rounded-xs"
+                                          style={{ backgroundColor: courseColor || '#2563EB' }}
+                                        />
+                                        <span>{item.courseCode}</span>
+                                      </span>
+                                    )}
+                                    <span>{item.scheduledDate}</span>
+                                    {!item.completed && item.scheduledDate < todayKey && (
+                                      <span className="font-sans font-semibold text-amber-600 dark:text-amber-400">
+                                        · Overdue
+                                      </span>
+                                    )}
+                                    {item.startTime && <span>· {item.startTime}</span>}
+                                    <span>· {item.durationMinutes} min</span>
+
+                                    {linkedNote && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenNote(linkedNote)}
+                                        className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-sans font-medium cursor-pointer"
+                                      >
+                                        <BookOpen className="w-3 h-3" />
+                                        <span>Open {linkedNote.title}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                {!item.completed && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedSyncTodoId((prev) =>
+                                          prev === item.id ? null : item.id
+                                        )
+                                      }
+                                      title="Sync study alarm to phone calendar"
+                                      aria-label={`Sync ${item.title} to phone calendar`}
+                                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border cursor-pointer ${
+                                        expandedSyncTodoId === item.id
+                                          ? 'border-blue-600/40 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                      }`}
+                                    >
+                                      <CalendarPlus className="w-3 h-3" />
+                                      <span className="hidden sm:inline">Alarm</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTimerDuration(
+                                          Math.max(5, item.durationMinutes),
+                                          item.title
+                                        );
+                                        setTimerRunning(true);
+                                        focusCardRef.current?.scrollIntoView({
+                                          behavior: 'smooth',
+                                          block: 'nearest',
+                                        });
+                                      }}
+                                      title="Start focus timer for this task"
+                                      className="px-2.5 py-1 rounded-md text-[11px] font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                    >
+                                      Focus
+                                    </button>
+                                  </>
                                 )}
-                              </button>
+                                <button
+                                  type="button"
+                                  disabled={deletingTodoId === item.id}
+                                  onClick={() => {
+                                    if (deletingTodoId === item.id) return;
+                                    setDeletingTodoId(item.id);
+                                    setTaskError(null);
+                                    void Promise.resolve(onDeleteTodo(item))
+                                      .then(() => {
+                                        onNotify?.('Study task removed.', 'info');
+                                      })
+                                      .catch((err) => {
+                                        const message =
+                                          formatExactError(err) || 'Unable to delete study task.';
+                                        setTaskError(message);
+                                        onNotify?.(message, 'error');
+                                      })
+                                      .finally(() => {
+                                        setDeletingTodoId((prev) => (prev === item.id ? null : prev));
+                                      });
+                                  }}
+                                  aria-label={`Delete ${item.title}`}
+                                  className="p-1.5 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-500/10 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                                >
+                                  {deletingTodoId === item.id ? (
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="w-4 h-4" />
+                                  )}
+                                </button>
+                              </div>
                             </div>
+
+                            {expandedSyncTodoId === item.id && !item.completed && (
+                              <div className="ml-8 flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+                                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  Add phone alarm (15m heads-up + start alert):
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={syncingTaskId === item.id}
+                                  onClick={() => void handleSyncTasksToPhone([item], item.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-45 cursor-pointer"
+                                >
+                                  {syncingTaskId === item.id ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <CalendarPlus className="w-3 h-3" />
+                                  )}
+                                  <span>Phone Calendar (.ics)</span>
+                                </button>
+                                <a
+                                  href={buildGoogleCalendarEventUrl(item)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                >
+                                  <span>Google Calendar</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              </div>
+                            )}
                           </div>
                         );
                       })}

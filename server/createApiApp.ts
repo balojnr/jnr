@@ -71,7 +71,7 @@ interface PracticeNoteRequestBody {
 }
 
 function getGenAIClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured in server environment.');
   }
@@ -210,6 +210,14 @@ function formatGeminiError(error: unknown): { status: number; code: string; mess
   const raw = error instanceof Error ? error.message : String(error);
   const lower = raw.toLowerCase();
 
+  if (lower.includes('gemini_api_key is not configured')) {
+    return {
+      status: 503,
+      code: 'GEMINI_API_KEY_MISSING',
+      message:
+        'GEMINI_API_KEY is not configured in server environment. Add GEMINI_API_KEY in Vercel Settings -> Environment Variables (then redeploy) or in AI Studio Settings -> Secrets.',
+    };
+  }
   if (lower.includes('api_key_invalid') || lower.includes('api key not valid')) {
     return {
       status: 400,
@@ -854,6 +862,7 @@ export function createApiApp(): Express {
     const mem = process.memoryUsage();
     res.json({
       ok: true,
+      aiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
       uptimeSec: Math.round(process.uptime()),
       heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
     });
@@ -1149,7 +1158,7 @@ export function createApiApp(): Express {
       res.json({ questions, quizToken });
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
@@ -1354,7 +1363,7 @@ export function createApiApp(): Express {
       res.json(parsed);
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
@@ -1488,7 +1497,7 @@ export function createApiApp(): Express {
       res.json(parsed);
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
@@ -1643,7 +1652,7 @@ export function createApiApp(): Express {
       });
     } catch (error) {
       const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
@@ -1769,9 +1778,9 @@ export function createApiApp(): Express {
     } catch (error) {
       const formatted = formatGeminiError(error);
       if (!res.headersSent) {
-        res.status(formatted.status).json({ error: formatted.message });
+        res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
       } else if (!res.writableEnded && !res.destroyed) {
-        res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+        res.write(`data: ${JSON.stringify({ error: formatted.message, code: formatted.code })}\n\n`);
         res.end();
       }
     }
