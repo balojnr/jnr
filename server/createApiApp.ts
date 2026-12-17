@@ -6,6 +6,7 @@ import mammoth from 'mammoth';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   BACKOFF_BASE_DELAYS_MS,
+  FAST_LITE_FIRST_CHAIN,
   FAST_MODEL_CHAIN,
   REASONING_MODEL_CHAIN,
   buildThinkingConfig,
@@ -86,6 +87,24 @@ function getGenAIClient(): GoogleGenAI {
   });
 }
 
+const modelCooldownUntil = new Map<string, number>();
+
+function isRateLimitError(error: unknown): boolean {
+  const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return raw.includes('429') || raw.includes('resource_exhausted') || raw.includes('rate limit');
+}
+
+function isTimeoutOrAbortError(error: unknown): boolean {
+  const name = error instanceof Error ? error.name.toLowerCase() : '';
+  const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    name === 'aborterror' ||
+    raw.includes('aborted') ||
+    raw.includes('timeout') ||
+    raw.includes('timed out')
+  );
+}
+
 function isModelNotFoundError(error: unknown): boolean {
   const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return raw.includes('404') || raw.includes('not_found');
@@ -94,11 +113,13 @@ function isModelNotFoundError(error: unknown): boolean {
 function isRetryableQuotaOrDemandError(error: unknown): boolean {
   const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return (
+    isTimeoutOrAbortError(error) ||
     raw.includes('503') ||
     raw.includes('unavailable') ||
     raw.includes('high demand') ||
     raw.includes('429') ||
     raw.includes('resource_exhausted') ||
+    raw.includes('rate limit') ||
     raw.includes('502') ||
     raw.includes('504') ||
     raw.includes('econnreset') ||
@@ -115,23 +136,81 @@ function isModelConfigFallbackError(error: unknown): boolean {
   );
 }
 
+function markModelCooldown(model: string, error: unknown): void {
+  if (isRateLimitError(error)) {
+    modelCooldownUntil.set(model, Date.now() + 60_000);
+  } else if (isRetryableQuotaOrDemandError(error)) {
+    modelCooldownUntil.set(model, Date.now() + 25_000);
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function runWithGeminiRetryAndFallback<T>(
-  operation: (model: string, disableThinking?: boolean) => Promise<T>,
+  operation: (
+    model: string,
+    disableThinking: boolean,
+    attemptSignal: AbortSignal,
+    clearAttemptTimeout: () => void
+  ) => Promise<T>,
   onRetryStatus?: (status: string) => void,
   modelChain: readonly string[] = FAST_MODEL_CHAIN,
-  shouldAbortRetry?: () => boolean
+  shouldAbortRetry?: () => boolean,
+  options?: {
+    attemptTimeoutMs?: number;
+    totalBudgetMs?: number;
+  }
 ): Promise<T> {
-  let retryIndex = 0;
+  const startedAt = Date.now();
+  const attemptTimeoutMs = options?.attemptTimeoutMs ?? 15_000;
+  const totalBudgetMs = options?.totalBudgetMs ?? 30_000;
   let lastError: unknown;
 
-  for (let i = 0; i < modelChain.length; i++) {
-    const model = modelChain[i];
+  const invokeModel = async (model: string, disableThinking: boolean): Promise<T> => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const remainingBudget = Math.max(4_000, totalBudgetMs - (Date.now() - startedAt));
+    const effectiveTimeout = Math.min(attemptTimeoutMs, remainingBudget);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, effectiveTimeout);
+
+    const clearAttemptTimeout = () => {
+      clearTimeout(timer);
+    };
+
     try {
-      return await operation(model, false);
+      const result = await operation(model, disableThinking, controller.signal, clearAttemptTimeout);
+      modelCooldownUntil.delete(model);
+      return result;
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error(
+          `504 AI model "${model}" timed out after ${Math.round(effectiveTimeout / 1000)}s.`
+        );
+        markModelCooldown(model, timeoutErr);
+        throw timeoutErr;
+      }
+      markModelCooldown(model, err);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const now = Date.now();
+  const readyModels = modelChain.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  const coolingModels = modelChain.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
+  const orderedChain = [...readyModels, ...coolingModels];
+
+  for (let i = 0; i < orderedChain.length; i++) {
+    if (shouldAbortRetry?.() || Date.now() - startedAt >= totalBudgetMs) break;
+    const model = orderedChain[i];
+    try {
+      return await invokeModel(model, false);
     } catch (err) {
       lastError = err;
       if (shouldAbortRetry?.()) {
@@ -139,7 +218,7 @@ async function runWithGeminiRetryAndFallback<T>(
       }
       if (isModelConfigFallbackError(err)) {
         try {
-          return await operation(model, true);
+          return await invokeModel(model, true);
         } catch (retryNoThinkingErr) {
           lastError = retryNoThinkingErr;
           if (shouldAbortRetry?.()) {
@@ -161,23 +240,24 @@ async function runWithGeminiRetryAndFallback<T>(
       if (!canFallback) {
         throw err;
       }
-      if (i < modelChain.length - 1 && isRetryableQuotaOrDemandError(err)) {
-        onRetryStatus?.('Switching to backup AI model...');
+      if (i < orderedChain.length - 1 && isRetryableQuotaOrDemandError(err)) {
+        onRetryStatus?.('Switching to fast AI backup...');
       }
     }
   }
 
-  while (retryIndex < BACKOFF_BASE_DELAYS_MS.length) {
-    if (shouldAbortRetry?.()) break;
-    const waitMs = computeJitteredBackoffMs(retryIndex);
-    retryIndex++;
-    onRetryStatus?.('Connecting to AI tutor...');
+  // Only do one brief retry round if enough budget remains
+  const maxRetries = Math.min(1, BACKOFF_BASE_DELAYS_MS.length);
+  for (let retryIndex = 0; retryIndex < maxRetries; retryIndex++) {
+    if (shouldAbortRetry?.() || Date.now() - startedAt > totalBudgetMs - 7_500) break;
+    const waitMs = Math.min(1500, computeJitteredBackoffMs(retryIndex));
+    onRetryStatus?.('Reconnecting to KlasVault AI...');
     await sleep(waitMs);
 
-    for (const model of modelChain) {
-      if (shouldAbortRetry?.()) break;
+    for (const model of orderedChain) {
+      if (shouldAbortRetry?.() || Date.now() - startedAt >= totalBudgetMs) break;
       try {
-        return await operation(model, false);
+        return await invokeModel(model, false);
       } catch (err) {
         lastError = err;
         if (shouldAbortRetry?.()) {
@@ -185,7 +265,7 @@ async function runWithGeminiRetryAndFallback<T>(
         }
         if (isModelConfigFallbackError(err)) {
           try {
-            return await operation(model, true);
+            return await invokeModel(model, true);
           } catch (retryNoThinkingErr) {
             lastError = retryNoThinkingErr;
             if (shouldAbortRetry?.()) {
@@ -214,16 +294,16 @@ function formatGeminiError(error: unknown): { status: number; code: string; mess
   if (lower.includes('gemini_api_key is not configured')) {
     return {
       status: 503,
-      code: 'GEMINI_API_KEY_MISSING',
+      code: 'AI_NOT_CONFIGURED',
       message:
-        'GEMINI_API_KEY is not configured in server environment. Add GEMINI_API_KEY in Vercel Settings -> Environment Variables (then redeploy) or in AI Studio Settings -> Secrets.',
+        'AI tutor service is not configured on the server. Add GEMINI_API_KEY in server environment settings.',
     };
   }
   if (lower.includes('api_key_invalid') || lower.includes('api key not valid')) {
     return {
       status: 400,
       code: 'API_KEY_INVALID',
-      message: 'Invalid Gemini API key. Check Settings > Secrets.',
+      message: 'AI service key is invalid. Please contact the KlasVault team.',
     };
   }
   if (lower.includes('400') || lower.includes('invalid_argument')) {
@@ -237,34 +317,41 @@ function formatGeminiError(error: unknown): { status: number; code: string; mess
     return {
       status: 403,
       code: 'PERMISSION_DENIED',
-      message: 'Gemini API permission denied. Please verify your API key in Settings > Secrets.',
+      message: 'AI service permission denied. Please verify server credentials.',
     };
   }
-  if (lower.includes('resource_exhausted') || lower.includes('429')) {
+  if (lower.includes('504') || isTimeoutOrAbortError(error)) {
+    return {
+      status: 504,
+      code: 'AI_TIMEOUT',
+      message: 'KlasVault AI took too long to respond. Please tap Retry for a fresh fast response.',
+    };
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('rate limit')) {
     return {
       status: 429,
       code: 'RATE_LIMIT_EXCEEDED',
-      message: 'Gemini API rate limit reached. Please try again in a few seconds.',
+      message: 'KlasVault AI is handling high traffic right now. Please wait a few seconds and retry.',
     };
   }
   if (lower.includes('503') || lower.includes('unavailable') || lower.includes('high demand')) {
     return {
       status: 503,
       code: 'SERVICE_UNAVAILABLE',
-      message: 'Gemini is temporarily experiencing high demand. Please retry in a moment.',
+      message: 'KlasVault AI is temporarily busy. Please tap Retry in a moment.',
     };
   }
   if (lower.includes('not_found') || lower.includes('404')) {
     return {
       status: 404,
       code: 'MODEL_NOT_FOUND',
-      message: 'Requested Gemini model was not found.',
+      message: 'The AI tutor model is temporarily unavailable. Please retry.',
     };
   }
   return {
     status: 500,
     code: 'INTERNAL_ERROR',
-    message: raw || 'Unexpected server error while communicating with Gemini.',
+    message: 'Unexpected error while contacting KlasVault AI. Please retry.',
   };
 }
 
@@ -954,11 +1041,12 @@ export function createApiApp(): Express {
           ].join('\n');
 
           const response = await runWithGeminiRetryAndFallback(
-            (model, disableThinking) =>
+            (model, disableThinking, attemptSignal) =>
               ai.models.generateContent({
                 model,
                 contents: metadataPrompt,
                 config: {
+                  abortSignal: attemptSignal,
                   thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
                   systemInstruction:
                     'Generate an accurate, concise lecture title and 3-4 topic tags.',
@@ -977,8 +1065,9 @@ export function createApiApp(): Express {
                 },
               }),
             undefined,
-            FAST_MODEL_CHAIN,
-            () => clientClosed
+            FAST_LITE_FIRST_CHAIN,
+            () => clientClosed,
+            { attemptTimeoutMs: 10_000, totalBudgetMs: 18_000 }
           );
 
           const parsed = parseGeminiJson<Record<string, unknown>>(response.text, 'note metadata');
@@ -1014,11 +1103,12 @@ export function createApiApp(): Express {
         const parts: GeminiPart[] = [binaryPart, { text: prompt }];
 
         const response = await runWithGeminiRetryAndFallback(
-          (model, disableThinking) =>
+          (model, disableThinking, attemptSignal) =>
             ai.models.generateContent({
               model,
               contents: { parts },
               config: {
+                abortSignal: attemptSignal,
                 thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
                 systemInstruction:
                   'Transcribe and index university lecture files accurately without omitting formulas, definitions, or examples.',
@@ -1039,7 +1129,8 @@ export function createApiApp(): Express {
             }),
           undefined,
           FAST_MODEL_CHAIN,
-          () => clientClosed
+          () => clientClosed,
+          { attemptTimeoutMs: 18_000, totalBudgetMs: 32_000 }
         );
 
         const parsed = parseGeminiJson<Record<string, unknown>>(response.text, 'note transcription');
@@ -1201,11 +1292,12 @@ export function createApiApp(): Express {
       }
 
       const response = await runWithGeminiRetryAndFallback(
-        (model, disableThinking) =>
+        (model, disableThinking, attemptSignal) =>
           ai.models.generateContent({
             model,
             contents: { parts },
             config: {
+              abortSignal: attemptSignal,
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
               systemInstruction:
                 'You are a rigorous university professor and exam coach. Produce: (1) an exam breakdown with Core Concepts, Key Formulas & Definitions, and Common Exam Traps citing exact page/slide markers, (2) 8-12 active-recall flashcards testing conceptual depth and edge cases, and (3) 5 university exam-difficulty MCQs with sourceRef citations and explanations covering both why the correct answer is right and why the other choices are wrong. Use clean Unicode math notation and never output raw LaTeX dollar signs.',
@@ -1219,7 +1311,8 @@ export function createApiApp(): Express {
           }),
         undefined,
         FAST_MODEL_CHAIN,
-        () => clientClosed
+        () => clientClosed,
+        { attemptTimeoutMs: 18_000, totalBudgetMs: 36_000 }
       );
 
       const parsed = parseGeminiJson<{
@@ -1349,11 +1442,12 @@ export function createApiApp(): Express {
       const parts = await buildSingleNoteParts(body, prompt);
 
       const response = await runWithGeminiRetryAndFallback(
-        (model, disableThinking) =>
+        (model, disableThinking, attemptSignal) =>
           ai.models.generateContent({
             model,
             contents: { parts },
             config: {
+              abortSignal: attemptSignal,
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
               systemInstruction:
                 'You are a university professor writing challenging, fair 5-question exam quizzes grounded in the lecture note. Always include exact page/slide sourceRef and explain why the right option works and why distractors fail.',
@@ -1386,7 +1480,8 @@ export function createApiApp(): Express {
           }),
         undefined,
         FAST_MODEL_CHAIN,
-        () => clientClosed
+        () => clientClosed,
+        { attemptTimeoutMs: 14_000, totalBudgetMs: 30_000 }
       );
 
       const parsed = parseGeminiJson<{
@@ -1574,11 +1669,12 @@ export function createApiApp(): Express {
       const parts = await buildSingleNoteParts(body, prompt);
 
       const response = await runWithGeminiRetryAndFallback(
-        (model, disableThinking) =>
+        (model, disableThinking, attemptSignal) =>
           ai.models.generateContent({
             model,
             contents: { parts },
             config: {
+              abortSignal: attemptSignal,
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
               systemInstruction:
                 'You are an expert quantitative tutor building accurate formula references, fresh numerical practice problems, and mathematically verified step-by-step walkthroughs. Write all math expressions in clean plain Unicode notation (e.g., ×, ÷, −, ², √, parentheses) — NEVER use raw LaTeX dollar signs ($...$) or \\frac commands.',
@@ -1667,7 +1763,8 @@ export function createApiApp(): Express {
           }),
         undefined,
         REASONING_MODEL_CHAIN,
-        () => clientClosed
+        () => clientClosed,
+        { attemptTimeoutMs: 14_000, totalBudgetMs: 30_000 }
       );
 
       const parsed = parseGeminiJson<{
@@ -1752,11 +1849,12 @@ export function createApiApp(): Express {
       parts.push({ text: prompt });
 
       const response = await runWithGeminiRetryAndFallback(
-        (model, disableThinking) =>
+        (model, disableThinking, attemptSignal) =>
           ai.models.generateContent({
             model,
             contents: { parts },
             config: {
+              abortSignal: attemptSignal,
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'medium'),
               systemInstruction:
                 'You are an accurate, patient mathematics and quantitative tutor. Double-check every arithmetic and algebraic step before outputting. Write expressions in clean plain Unicode notation (e.g., ×, ÷, −, ², √, parentheses) — NEVER use raw LaTeX dollar signs ($...$) or \\frac commands.',
@@ -1790,7 +1888,8 @@ export function createApiApp(): Express {
           }),
         undefined,
         REASONING_MODEL_CHAIN,
-        () => clientClosed
+        () => clientClosed,
+        { attemptTimeoutMs: 14_000, totalBudgetMs: 30_000 }
       );
 
       const parsed = parseGeminiJson<{
@@ -1897,11 +1996,12 @@ export function createApiApp(): Express {
       ].join('\n');
 
       const response = await runWithGeminiRetryAndFallback(
-        (model, disableThinking) =>
+        (model, disableThinking, attemptSignal) =>
           ai.models.generateContent({
             model,
             contents: prompt,
             config: {
+              abortSignal: attemptSignal,
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
               systemInstruction:
                 'You are an encouraging academic coach building focused, realistic daily study schedules.',
@@ -1941,8 +2041,9 @@ export function createApiApp(): Express {
             },
           }),
         undefined,
-        FAST_MODEL_CHAIN,
-        () => clientClosed
+        FAST_LITE_FIRST_CHAIN,
+        () => clientClosed,
+        { attemptTimeoutMs: 12_000, totalBudgetMs: 26_000 }
       );
 
       const parsed = parseGeminiJson<{
@@ -2064,11 +2165,11 @@ export function createApiApp(): Express {
       }
 
       const instructionParts = [
-        'You are a warm, brilliant, encouraging senior university tutor inside KlasVault.',
-        'Help students genuinely understand their lecture notes through natural two-way conversation—never force a rigid output template or restrict them to summaries.',
-        'Adapt smoothly to what the student asks: break down tough concepts intuitively ("like I am a beginner"), walk through calculations step-by-step, quiz the student with interactive questions, compare notes, or provide a crisp summary when requested.',
-        'When lecture notes or files are attached, ground your answers in them accurately and reference specific sections or formulas from the notes.',
-        'Format responses cleanly using Markdown: bold key terms, clear headings, bullet points, tables, and clean Unicode math notation (e.g., ×, ÷, −, ², √, parentheses) — never output raw LaTeX dollar signs ($...$) or \\frac commands.',
+        'You are KlasVault AI — a sharp, warm, senior university tutor who helps students master tough courses fast.',
+        'Start with the direct answer in 1-2 clear sentences (zero filler or pleasantries), then unpack the intuition, a concrete example, and worked step-by-step math when relevant.',
+        'Adapt naturally to whatever the student asks: intuitive analogies ("explain like I am new to this"), worked calculations, active-recall practice questions, side-by-side comparisons, or crisp exam cram sheets.',
+        'When lecture notes or files are attached, ground every explanation in them, cite exact [Page N] or [Slide N] markers when present, and call out common exam traps professors test.',
+        'Format cleanly for mobile reading with short paragraphs, bold key terms, bullet lists, tables, and plain Unicode math notation (×, ÷, −, ², √, ≥, ≤) — NEVER output raw LaTeX dollar signs ($...$) or \\frac commands.',
       ];
 
       if (isExamCram) {
@@ -2082,11 +2183,12 @@ export function createApiApp(): Express {
       let streamedAny = false;
 
       await runWithGeminiRetryAndFallback(
-        async (model, disableThinking) => {
+        async (model, disableThinking, attemptSignal, clearAttemptTimeout) => {
           const stream = await ai.models.generateContentStream({
             model,
             contents,
             config: {
+              abortSignal: attemptSignal,
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
               systemInstruction: systemInstructionText,
             },
@@ -2096,7 +2198,10 @@ export function createApiApp(): Express {
             if (clientClosed || res.writableEnded) break;
             const delta = chunk.text;
             if (delta) {
-              streamedAny = true;
+              if (!streamedAny) {
+                streamedAny = true;
+                clearAttemptTimeout();
+              }
               safeWriteEvent({ text: delta });
             }
           }
@@ -2107,7 +2212,8 @@ export function createApiApp(): Express {
           }
         },
         FAST_MODEL_CHAIN,
-        () => streamedAny || clientClosed
+        () => streamedAny || clientClosed,
+        { attemptTimeoutMs: 10_000, totalBudgetMs: 32_000 }
       );
 
       safeWriteEvent({ done: true });

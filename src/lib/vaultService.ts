@@ -64,19 +64,33 @@ import {
   sanitizeTopics,
 } from '../types/vault';
 
+const pendingProfileEnsures = new Map<string, Promise<void>>();
+
 export async function ensureUserProfile(user: User): Promise<void> {
+  const existing = pendingProfileEnsures.get(user.uid);
+  if (existing) return existing;
+
+  const task = runEnsureUserProfile(user).finally(() => {
+    if (pendingProfileEnsures.get(user.uid) === task) {
+      pendingProfileEnsures.delete(user.uid);
+    }
+  });
+  pendingProfileEnsures.set(user.uid, task);
+  return task;
+}
+
+async function runEnsureUserProfile(user: User): Promise<void> {
   const path = `users/${user.uid}`;
   const ref = doc(requireFirestoreDb(), 'users', user.uid);
-  const displayName = (user.displayName || user.email?.split('@')[0] || 'Student').slice(
-    0,
-    VAULT_LIMITS.DISPLAY_NAME_MAX
-  );
+  const rawDisplayName =
+    user.displayName?.trim() || user.email?.split('@')[0]?.trim() || 'Student';
+  const displayName = rawDisplayName.slice(0, VAULT_LIMITS.DISPLAY_NAME_MAX);
   const rawEmail = (user.email || `${user.uid}@users.local`).trim();
   const email = (rawEmail.length >= 3 ? rawEmail : `${user.uid}@users.local`).slice(
     0,
     VAULT_LIMITS.EMAIL_MAX
   );
-  const photoURL = (user.photoURL || '').slice(0, VAULT_LIMITS.PHOTO_URL_MAX);
+  const photoURL = (user.photoURL || '').trim().slice(0, VAULT_LIMITS.PHOTO_URL_MAX);
   const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
   try {
@@ -1552,6 +1566,80 @@ export async function deleteAdminFeedback(feedbackId: string): Promise<void> {
     await deleteDoc(doc(requireFirestoreDb(), 'feedback', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `feedback/${safeId}`);
+  }
+}
+
+export interface AdminUserSummary {
+  uid: string;
+  displayName: string;
+  email?: string;
+  totalUploads: number;
+  quizzesCompleted: number;
+  lastActiveAtMs?: number;
+  createdAtMs?: number;
+}
+
+function extractTimestampMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (
+    value &&
+    typeof value === 'object' &&
+    'toMillis' in value &&
+    typeof (value as { toMillis?: unknown }).toMillis === 'function'
+  ) {
+    const ms = (value as { toMillis: () => number }).toMillis();
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    'seconds' in value &&
+    typeof (value as { seconds?: unknown }).seconds === 'number'
+  ) {
+    return (value as { seconds: number }).seconds * 1000;
+  }
+  return undefined;
+}
+
+export async function listAdminUsers(): Promise<AdminUserSummary[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(requireFirestoreDb(), 'users'), limit(200))
+    );
+    const items = snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const lastActiveAtMs =
+        extractTimestampMs(data.lastActiveAt) ?? extractTimestampMs(data.updatedAt);
+      const createdAtMs = extractTimestampMs(data.createdAt);
+      return {
+        uid: String(data.uid || d.id),
+        displayName:
+          typeof data.displayName === 'string' && data.displayName.trim()
+            ? data.displayName.trim()
+            : 'Student',
+        email: typeof data.email === 'string' && data.email.trim() ? data.email.trim() : undefined,
+        totalUploads:
+          typeof data.totalUploads === 'number' && Number.isFinite(data.totalUploads)
+            ? data.totalUploads
+            : 0,
+        quizzesCompleted:
+          typeof data.quizzesCompleted === 'number' && Number.isFinite(data.quizzesCompleted)
+            ? data.quizzesCompleted
+            : 0,
+        lastActiveAtMs,
+        createdAtMs,
+      };
+    });
+
+    items.sort((a, b) => {
+      const aTime = a.lastActiveAtMs ?? a.createdAtMs ?? 0;
+      const bTime = b.lastActiveAtMs ?? b.createdAtMs ?? 0;
+      return bTime - aTime;
+    });
+
+    return items;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'users');
   }
 }
 

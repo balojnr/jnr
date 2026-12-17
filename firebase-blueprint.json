@@ -706,7 +706,7 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Private user profile containing PII; restricted strictly to the owning user."
+      "description": "Private user profile containing PII; restricted strictly to the owning user and verified admins (read-only)."
     },
     "/users/{userId}/courses/{courseId}": {
       "schema": { "$ref": "#/entities/CourseFolder" },

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useDropzone, type FileRejection } from 'react-dropzone';
 import {
   Award,
@@ -50,7 +50,6 @@ interface LibraryViewProps {
   dropError: string | null;
   onClearDropError: () => void;
   onDropHandout: (file: File, courseCode: string) => Promise<void> | void;
-  openPickerSignal?: number;
   onOpenReader: (note: LectureNote, initialTab?: StudyViewerTab) => void;
   onAskAi?: (note: LectureNote, initialPrompt?: string) => void;
   onDeleteNote: (note: LectureNote) => Promise<void> | void;
@@ -103,7 +102,6 @@ export function LibraryView({
   dropError,
   onClearDropError,
   onDropHandout,
-  openPickerSignal = 0,
   onOpenReader,
   onAskAi,
   onDeleteNote,
@@ -116,7 +114,6 @@ export function LibraryView({
   const [deletingNoteId, setDeletingNoteId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [localDropError, setLocalDropError] = useState<string | null>(null);
-  const lastPickerSignalRef = useRef(openPickerSignal);
 
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -176,15 +173,6 @@ export function LibraryView({
     noClick: true,
     noKeyboard: true,
   });
-
-  useEffect(() => {
-    if (openPickerSignal !== lastPickerSignalRef.current) {
-      lastPickerSignalRef.current = openPickerSignal;
-      if (!processingProgress) {
-        open();
-      }
-    }
-  }, [openPickerSignal, open, processingProgress]);
 
   const courseMap = useMemo(
     () => new Map(courses.map((c) => [c.code.toUpperCase(), c])),

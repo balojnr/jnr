@@ -5,12 +5,17 @@ import { ThinkingLevel } from '@google/genai';
  */
 export const FAST_MODEL_CHAIN = [
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+] as const;
+
+export const FAST_LITE_FIRST_CHAIN = [
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
 ] as const;
 
 export const REASONING_MODEL_CHAIN = [
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
 ] as const;
 
 export const BACKOFF_BASE_DELAYS_MS = [1200, 2600] as const;
@@ -28,9 +33,9 @@ export function buildThinkingConfig(
   model: string,
   preferredLevel: 'low' | 'medium'
 ): { thinkingLevel: ThinkingLevel } | undefined {
-  if (model === 'gemini-3.1-flash-lite') {
+  if (model === 'gemini-3.5-flash-lite') {
     return {
-      thinkingLevel: preferredLevel === 'medium' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+      thinkingLevel: preferredLevel === 'medium' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
     };
   }
   return {

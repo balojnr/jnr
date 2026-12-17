@@ -12,6 +12,7 @@ import {
   Send,
   Share2,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import { formatExactError } from '../lib/firebase';
@@ -19,8 +20,10 @@ import { getCanonicalAppShareUrl, handleShareLink } from '../lib/shareUrl';
 import {
   deleteAdminFeedback,
   listAdminFeedback,
+  listAdminUsers,
   submitCloudFeedback,
   submitFeedbackViaApi,
+  type AdminUserSummary,
   type FeedbackCategory,
   type FeedbackInboxItem,
 } from '../lib/vaultService';
@@ -67,7 +70,7 @@ export function FeedbackContactModal({
   const isAdminUser =
     isCloudConnected && userEmail?.trim().toLowerCase() === DIRECT_EMAIL_ADDRESS;
 
-  const [tab, setTab] = useState<'feedback' | 'contact' | 'inbox'>(initialTab);
+  const [tab, setTab] = useState<'feedback' | 'contact' | 'inbox' | 'users'>(initialTab);
   const [category, setCategory] = useState<FeedbackCategory>('Bug Report');
   const [courseDepartment, setCourseDepartment] = useState('');
   const [message, setMessage] = useState('');
@@ -79,6 +82,8 @@ export function FeedbackContactModal({
   const [inboxItems, setInboxItems] = useState<FeedbackInboxItem[]>([]);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [deletingFeedbackId, setDeletingFeedbackId] = useState<string | null>(null);
+  const [adminUsers, setAdminUsers] = useState<AdminUserSummary[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -103,6 +108,28 @@ export function FeedbackContactModal({
       })
       .finally(() => {
         if (active) setLoadingInbox(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, tab, isAdminUser]);
+
+  useEffect(() => {
+    if (!open || tab !== 'users' || !isAdminUser) return;
+    let active = true;
+    setLoadingUsers(true);
+    setError(null);
+    void listAdminUsers()
+      .then((items) => {
+        if (active) setAdminUsers(items);
+      })
+      .catch((err) => {
+        if (active) {
+          setError(formatExactError(err) || 'Unable to load user metrics.');
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingUsers(false);
       });
     return () => {
       active = false;
@@ -278,7 +305,7 @@ export function FeedbackContactModal({
             role="tablist"
             aria-label="Feedback and contact options"
             className={`grid gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0B1120] border border-slate-200 dark:border-[#1E293B] ${
-              isAdminUser ? 'grid-cols-3' : 'grid-cols-2'
+              isAdminUser ? 'grid-cols-4' : 'grid-cols-2'
             }`}
           >
             <button
@@ -289,13 +316,13 @@ export function FeedbackContactModal({
                 setTab('feedback');
                 setError(null);
               }}
-              className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                 tab === 'feedback'
                   ? 'bg-[#2563EB] text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              Send Feedback
+              Feedback
             </button>
             <button
               type="button"
@@ -305,32 +332,51 @@ export function FeedbackContactModal({
                 setTab('contact');
                 setError(null);
               }}
-              className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                 tab === 'contact'
                   ? 'bg-[#2563EB] text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              Contact Creator
+              Creator
             </button>
             {isAdminUser && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'inbox'}
-                onClick={() => {
-                  setTab('inbox');
-                  setError(null);
-                }}
-                className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-1.5 ${
-                  tab === 'inbox'
-                    ? 'bg-[#2563EB] text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                <Inbox className="w-3.5 h-3.5 shrink-0" />
-                <span>Inbox</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'inbox'}
+                  onClick={() => {
+                    setTab('inbox');
+                    setError(null);
+                  }}
+                  className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-1 ${
+                    tab === 'inbox'
+                      ? 'bg-[#2563EB] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Inbox className="w-3.5 h-3.5 shrink-0" />
+                  <span>Inbox</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'users'}
+                  onClick={() => {
+                    setTab('users');
+                    setError(null);
+                  }}
+                  className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-1 ${
+                    tab === 'users'
+                      ? 'bg-[#2563EB] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5 shrink-0" />
+                  <span>Users</span>
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -577,7 +623,7 @@ export function FeedbackContactModal({
                 </button>
               </div>
             </div>
-          ) : (
+          ) : tab === 'inbox' ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -681,6 +727,151 @@ export function FeedbackContactModal({
                 </div>
               )}
             </div>
+          ) : (
+            (() => {
+              const now = Date.now();
+              const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+              const twentyFourHoursMs = 24 * 60 * 60 * 1000;
+              const active7d = adminUsers.filter(
+                (u) => (u.lastActiveAtMs ?? u.createdAtMs ?? 0) >= now - sevenDaysMs
+              ).length;
+              const active24h = adminUsers.filter(
+                (u) => (u.lastActiveAtMs ?? u.createdAtMs ?? 0) >= now - twentyFourHoursMs
+              ).length;
+              const totalUploads = adminUsers.reduce((acc, u) => acc + u.totalUploads, 0);
+              const totalQuizzes = adminUsers.reduce((acc, u) => acc + u.quizzesCompleted, 0);
+
+              const formatActivity = (ms?: number) => {
+                if (!ms) return 'No timestamp';
+                const diffHours = Math.floor((now - ms) / (60 * 60 * 1000));
+                if (diffHours < 1) return 'Just now';
+                if (diffHours < 24) return `${diffHours}h ago`;
+                const diffDays = Math.floor(diffHours / 24);
+                if (diffDays === 1) return '1d ago';
+                if (diffDays < 7) return `${diffDays}d ago`;
+                return new Date(ms).toLocaleDateString();
+              };
+
+              return (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Signed-up accounts &amp; pitch traction
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingUsers}
+                      onClick={() => {
+                        setLoadingUsers(true);
+                        setError(null);
+                        void listAdminUsers()
+                          .then((items) => setAdminUsers(items))
+                          .catch((err) =>
+                            setError(formatExactError(err) || 'Unable to refresh users.')
+                          )
+                          .finally(() => setLoadingUsers(false));
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border border-slate-200 dark:border-[#1E293B] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-45"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingUsers ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+
+                  {error && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-600 dark:text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2"
+                    >
+                      {error}
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Total Users</p>
+                      <p className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                        {adminUsers.length}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Active (7d)</p>
+                      <p className="text-lg font-bold font-mono tabular-nums text-[#2563EB] dark:text-blue-400">
+                        {active7d}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Active (24h)</p>
+                      <p className="text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                        {active24h}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Handouts Saved</p>
+                      <p className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                        {totalUploads}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5 col-span-1 sm:col-span-2">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Quizzes Completed
+                      </p>
+                      <p className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                        {totalQuizzes}
+                      </p>
+                    </div>
+                  </div>
+
+                  {loadingUsers ? (
+                    <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
+                      <span>Loading accounts...</span>
+                    </div>
+                  ) : adminUsers.length === 0 ? (
+                    <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                      No signed-up user documents recorded yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {adminUsers.map((u) => {
+                        const activityMs = u.lastActiveAtMs ?? u.createdAtMs;
+                        const isRecent7d = Boolean(activityMs && activityMs >= now - sevenDaysMs);
+                        return (
+                          <div
+                            key={u.uid}
+                            className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-3 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {u.displayName}
+                                </p>
+                                {isRecent7d && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+                                    Active 7d
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {u.email || u.uid}
+                              </p>
+                            </div>
+                            <div className="text-right shrink-0 space-y-0.5">
+                              <p className="text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                                {formatActivity(activityMs)}
+                              </p>
+                              <p className="text-[10px] font-mono tabular-nums text-slate-400">
+                                {u.totalUploads} docs · {u.quizzesCompleted} quizzes
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()
           )}
         </div>
       </div>

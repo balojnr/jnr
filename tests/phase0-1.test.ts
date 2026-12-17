@@ -9,7 +9,7 @@ import {
 import { extractDocxTextFromZipBuffer, inflateRawCapped } from '../server/zipSafety.ts';
 
 test('Gemini model chains contain only verified canonical models', () => {
-  const allowed = new Set(['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+  const allowed = new Set(['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
   for (const model of FAST_MODEL_CHAIN) {
     assert.ok(allowed.has(model), `Unexpected fast model: ${model}`);
   }

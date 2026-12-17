@@ -3,10 +3,14 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
   BookOpen,
+  Calculator,
+  Calendar,
   CheckCircle2,
   CloudOff,
+  GraduationCap,
   Layers,
   LogOut,
+  Menu,
   MessageSquarePlus,
   MessageSquareText,
   Moon,
@@ -35,30 +39,41 @@ import {
   loadUserScopedLibrary,
   purgeLegacyGlobalStorage,
   saveFileBlob,
+  saveUserAssessments,
   saveUserChats,
   saveUserCourses,
   saveUserFlashcards,
   saveUserNotes,
   saveUserQuizResults,
+  saveUserTodos,
   updatePendingSubmissionError,
 } from './lib/localStore';
 import { processFileForUpload } from './lib/fileProcessor';
 import { capCleanTextForAiPayload } from './lib/textNormalization';
 import {
+  getCachedQuantLab,
+  getCachedQuiz,
+  getCachedStudyPack,
   hydrateOfflineStudyPacks,
   listCachedQuizNoteIds,
   listCachedStudyPackNoteIds,
   listOfflineNoteIds,
+  saveCachedQuantLab,
+  saveCachedQuiz,
   saveCachedStudyPack,
   subscribeOfflineCacheChanges,
 } from './lib/offlineFiles';
 import {
+  createCloudAssessment,
   createCloudCourse,
   createCloudFlashcard,
   createCloudNote,
+  createCloudTodo,
+  deleteCloudAssessment,
   deleteCloudChatSession,
   deleteCloudFlashcard,
   deleteCloudNote,
+  deleteCloudTodo,
   ensureUserProfile,
   flushPendingSubmissions,
   generateStudyPackViaApi,
@@ -67,6 +82,8 @@ import {
   reviewCloudFlashcard,
   saveCloudChatSession,
   syncQuizAttemptSubmission,
+  toggleCloudTodo,
+  updateCloudAssessment,
   updateCloudNote,
   uploadCloudNoteFile,
   withUploadTimeout,
@@ -81,9 +98,11 @@ import {
   sanitizeTopics,
   splitNoteBreakdownAndText,
   VAULT_LIMITS,
+  type AssessmentCategory,
   type ChatAttachment,
   type ChatMessage,
   type ChatSession,
+  type CourseAssessment,
   type CourseFolder,
   type Flashcard,
   type FlashcardRating,
@@ -91,6 +110,9 @@ import {
   type QuizResponse,
   type QuizResultRecord,
   type StudyPackFlashcard,
+  type StudyTodoItem,
+  type TodoPriority,
+  type TodoTimeSlot,
 } from './types/vault';
 import { AuthModal } from './components/AuthModal';
 import type { StudyViewerTab } from './components/DocumentReaderModal';
@@ -113,6 +135,15 @@ const FeedbackContactModal = lazy(() =>
 );
 const StudyChatView = lazy(() =>
   import('./components/StudyChatView').then((m) => ({ default: m.StudyChatView }))
+);
+const StudyPlannerView = lazy(() =>
+  import('./components/StudyPlannerView').then((m) => ({ default: m.StudyPlannerView }))
+);
+const CourseGradebookModal = lazy(() =>
+  import('./components/CourseGradebookModal').then((m) => ({ default: m.CourseGradebookModal }))
+);
+const CalculatorDrawer = lazy(() =>
+  import('./components/CalculatorDrawer').then((m) => ({ default: m.CalculatorDrawer }))
 );
 
 function generateId(prefix: string): string {
@@ -166,13 +197,16 @@ export default function App() {
     return saved ? saved === 'dark' : true;
   });
 
-  const [activeWorkspaceView, setActiveWorkspaceView] = useState<'library' | 'chat'>('library');
+  const [activeWorkspaceView, setActiveWorkspaceView] = useState<'library' | 'chat' | 'planner'>(
+    'library'
+  );
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>('all');
 
   // Auth & isolated demo session state
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [profileReadyUid, setProfileReadyUid] = useState<string | null>(null);
+  const profileReadyUidRef = useRef<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [firestoreSetupNotice, setFirestoreSetupNotice] = useState<string | null>(null);
@@ -210,6 +244,8 @@ export default function App() {
   const [localChats, setLocalChats] = useState<ChatSession[]>([]);
   const [localQuizResults, setLocalQuizResults] = useState<QuizResultRecord[]>([]);
   const [localFlashcards, setLocalFlashcards] = useState<Flashcard[]>([]);
+  const [localTodos, setLocalTodos] = useState<StudyTodoItem[]>([]);
+  const [localAssessments, setLocalAssessments] = useState<CourseAssessment[]>([]);
 
   // Per-user Firestore state
   const [cloudCourses, setCloudCourses] = useState<CourseFolder[]>([]);
@@ -217,6 +253,8 @@ export default function App() {
   const [cloudChats, setCloudChats] = useState<ChatSession[]>([]);
   const [cloudQuizAttempts, setCloudQuizAttempts] = useState<QuizResultRecord[]>([]);
   const [cloudFlashcards, setCloudFlashcards] = useState<Flashcard[]>([]);
+  const [cloudTodos, setCloudTodos] = useState<StudyTodoItem[]>([]);
+  const [cloudAssessments, setCloudAssessments] = useState<CourseAssessment[]>([]);
   const [cloudNotesServerReady, setCloudNotesServerReady] = useState(false);
 
   // Ask AI Chat state
@@ -230,9 +268,8 @@ export default function App() {
   const [processingProgress, setProcessingProgress] =
     useState<DropProcessingProgress | null>(null);
   const [dropError, setDropError] = useState<string | null>(null);
-  const [openPickerSignal, setOpenPickerSignal] = useState(0);
 
-  // Focused Modals
+  // Focused Modals & Tools
   const [readerState, setReaderState] = useState<{
     note: LectureNote;
     initialTab: StudyViewerTab;
@@ -242,6 +279,12 @@ export default function App() {
     courseCode?: string;
     note?: LectureNote | null;
   }>({ open: false });
+  const [gradebookState, setGradebookState] = useState<{
+    open: boolean;
+    courseCode?: string;
+  }>({ open: false });
+  const [calculatorOpen, setCalculatorOpen] = useState(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [feedbackModalState, setFeedbackModalState] = useState<{
     open: boolean;
     initialTab: 'feedback' | 'contact';
@@ -278,6 +321,22 @@ export default function App() {
       (a, b) => a.nextReviewAtMs - b.nextReviewAtMs
     );
   }, [isCloudConnected, cloudFlashcards, localFlashcards]);
+
+  const todos = useMemo(() => {
+    const merged = isCloudConnected ? mergeById(cloudTodos, localTodos) : localTodos;
+    return [...merged].sort((a, b) => {
+      if (a.completed !== b.completed) return a.completed ? 1 : -1;
+      const dateCmp = a.scheduledDate.localeCompare(b.scheduledDate);
+      return dateCmp !== 0 ? dateCmp : b.createdAtMs - a.createdAtMs;
+    });
+  }, [isCloudConnected, cloudTodos, localTodos]);
+
+  const assessments = useMemo(() => {
+    const merged = isCloudConnected
+      ? mergeById(cloudAssessments, localAssessments)
+      : localAssessments;
+    return [...merged].sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }, [isCloudConnected, cloudAssessments, localAssessments]);
 
   useEffect(() => {
     purgeLegacyGlobalStorage();
@@ -378,17 +437,31 @@ export default function App() {
     saveUserFlashcards(activeUserId, localFlashcards);
   }, [activeUserId, localFlashcards]);
 
+  useEffect(() => {
+    if (loadedForUidRef.current !== activeUserId) return;
+    saveUserTodos(activeUserId, localTodos);
+  }, [activeUserId, localTodos]);
+
+  useEffect(() => {
+    if (loadedForUidRef.current !== activeUserId) return;
+    saveUserAssessments(activeUserId, localAssessments);
+  }, [activeUserId, localAssessments]);
+
   const resetWorkspaceState = useCallback(() => {
     setLocalCourses([]);
     setLocalNotes([]);
     setLocalChats([]);
     setLocalQuizResults([]);
     setLocalFlashcards([]);
+    setLocalTodos([]);
+    setLocalAssessments([]);
     setCloudCourses([]);
     setCloudNotes([]);
     setCloudChats([]);
     setCloudQuizAttempts([]);
     setCloudFlashcards([]);
+    setCloudTodos([]);
+    setCloudAssessments([]);
     setCloudNotesServerReady(false);
     setAttachedNotes([]);
     setExamCramMode(false);
@@ -398,6 +471,9 @@ export default function App() {
     setActiveWorkspaceView('library');
     setReaderState(null);
     setFlashcardsModalState({ open: false });
+    setGradebookState({ open: false });
+    setCalculatorOpen(false);
+    setMobileToolsOpen(false);
     setLibraryFilter('all');
     setGuestPendingNotesCount(0);
     setAuthError(null);
@@ -414,6 +490,7 @@ export default function App() {
       loadedForUidRef.current = null;
       resetWorkspaceState();
       setAvatarFailed(false);
+      profileReadyUidRef.current = null;
       setProfileReadyUid(null);
       setUser(null);
       setDemoSessionId(activeDemo);
@@ -426,6 +503,8 @@ export default function App() {
       setLocalChats(scoped.chats);
       setLocalQuizResults(scoped.quizResults);
       setLocalFlashcards(scoped.flashcards);
+      setLocalTodos(scoped.todos);
+      setLocalAssessments(scoped.assessments);
 
       const missingText =
         firebaseConfigStatus.missingKeys.length > 0
@@ -445,6 +524,7 @@ export default function App() {
       loadedForUidRef.current = null;
       resetWorkspaceState();
       setAvatarFailed(false);
+      profileReadyUidRef.current = null;
       setProfileReadyUid(null);
       setUser(currentUser);
       setDemoSessionId(currentUser ? null : activeDemo);
@@ -457,6 +537,8 @@ export default function App() {
       setLocalChats(scoped.chats);
       setLocalQuizResults(scoped.quizResults);
       setLocalFlashcards(scoped.flashcards);
+      setLocalTodos(scoped.todos);
+      setLocalAssessments(scoped.assessments);
 
       if (currentUser) {
         const guestScoped = loadUserScopedLibrary('guest');
@@ -464,6 +546,7 @@ export default function App() {
 
         void ensureUserProfile(currentUser)
           .then(() => {
+            profileReadyUidRef.current = currentUser.uid;
             setProfileReadyUid(currentUser.uid);
             void recordUserActive(currentUser.uid);
           })
@@ -517,6 +600,16 @@ export default function App() {
       collection(db, 'users', uid, 'chats'),
       where('ownerId', '==', uid),
       limit(50)
+    );
+    const todosQuery = query(
+      collection(db, 'users', uid, 'todos'),
+      where('ownerId', '==', uid),
+      limit(200)
+    );
+    const assessmentsQuery = query(
+      collection(db, 'users', uid, 'assessments'),
+      where('ownerId', '==', uid),
+      limit(150)
     );
 
     const handleListenerError = (error: unknown, path: string) => {
@@ -723,12 +816,101 @@ export default function App() {
       }
     );
 
+    const unsubTodos = onSnapshot(
+      todosQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        const list: StudyTodoItem[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || uid),
+            visibility: data.visibility === 'study_group' ? 'study_group' : 'private',
+            studyGroupId: typeof data.studyGroupId === 'string' ? data.studyGroupId : undefined,
+            title: String(data.title || 'Study task'),
+            notes: typeof data.notes === 'string' ? data.notes : undefined,
+            courseCode: typeof data.courseCode === 'string' ? data.courseCode : undefined,
+            noteId: typeof data.noteId === 'string' ? data.noteId : undefined,
+            noteTitle: typeof data.noteTitle === 'string' ? data.noteTitle : undefined,
+            scheduledDate: String(data.scheduledDate || new Date().toISOString().slice(0, 10)),
+            timeSlot: (['morning', 'afternoon', 'evening', 'anytime'].includes(
+              String(data.timeSlot)
+            )
+              ? data.timeSlot
+              : 'anytime') as TodoTimeSlot,
+            startTime: typeof data.startTime === 'string' ? data.startTime : undefined,
+            durationMinutes: Number(data.durationMinutes || 30),
+            priority: (['high', 'medium', 'low'].includes(String(data.priority))
+              ? data.priority
+              : 'medium') as TodoPriority,
+            completed: Boolean(data.completed),
+            completedAtMs:
+              typeof data.completedAtMs === 'number' ? data.completedAtMs : undefined,
+            createdAtMs: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
+            updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
+          };
+        });
+        setCloudTodos(list);
+        if (list.length > 0 || !snapshot.metadata.fromCache) {
+          setLocalTodos(list);
+          saveUserTodos(uid, list);
+        }
+      },
+      (error) => {
+        if (isFirestoreUnavailableError(error)) return;
+        const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+        if (msg.includes('missing or insufficient permissions')) return;
+        handleListenerError(error, `users/${uid}/todos`);
+      }
+    );
+
+    const unsubAssessments = onSnapshot(
+      assessmentsQuery,
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        const list: CourseAssessment[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || uid),
+            courseCode: String(data.courseCode || 'GENERAL'),
+            title: String(data.title || 'Assessment'),
+            category: (['assignment', 'quiz', 'midterm', 'lab', 'project', 'final'].includes(
+              String(data.category)
+            )
+              ? data.category
+              : 'midterm') as AssessmentCategory,
+            weightPercent: Number(data.weightPercent || 10),
+            scorePercent:
+              typeof data.scorePercent === 'number' ? data.scorePercent : undefined,
+            completed: Boolean(data.completed),
+            dueDate: typeof data.dueDate === 'string' ? data.dueDate : undefined,
+            createdAtMs: data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now(),
+            updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
+          };
+        });
+        setCloudAssessments(list);
+        if (list.length > 0 || !snapshot.metadata.fromCache) {
+          setLocalAssessments(list);
+          saveUserAssessments(uid, list);
+        }
+      },
+      (error) => {
+        if (isFirestoreUnavailableError(error)) return;
+        const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+        if (msg.includes('missing or insufficient permissions')) return;
+        handleListenerError(error, `users/${uid}/assessments`);
+      }
+    );
+
     return () => {
       unsubCourses();
       unsubNotes();
       unsubFlashcards();
       unsubAttempts();
       unsubChats();
+      unsubTodos();
+      unsubAssessments();
     };
   }, [authReady, user]);
 
@@ -834,12 +1016,13 @@ export default function App() {
       if (isCloudConnected && user) {
         const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
         if (onlineNow) {
-          if (profileReadyUid !== user.uid) {
+          if (profileReadyUidRef.current !== user.uid) {
             await withUploadTimeout(
               ensureUserProfile(user),
               35_000,
               'Verifying user profile'
             );
+            profileReadyUidRef.current = user.uid;
             setProfileReadyUid(user.uid);
           }
 
@@ -884,7 +1067,7 @@ export default function App() {
 
       return newNote;
     },
-    [activeUserId, courses, isCloudConnected, profileReadyUid, user]
+    [activeUserId, courses, isCloudConnected, user]
   );
 
   const handleCreateFlashcard = useCallback(
@@ -916,8 +1099,9 @@ export default function App() {
 
       if (isCloudConnected && user) {
         if (onlineNow) {
-          if (profileReadyUid !== user.uid) {
+          if (profileReadyUidRef.current !== user.uid) {
             await ensureUserProfile(user);
+            profileReadyUidRef.current = user.uid;
             setProfileReadyUid(user.uid);
           }
           await createCloudFlashcard(user.uid, card);
@@ -926,7 +1110,7 @@ export default function App() {
         }
       }
     },
-    [activeUserId, isCloudConnected, profileReadyUid, user]
+    [activeUserId, isCloudConnected, user]
   );
 
   const handleDropHandout = useCallback(
@@ -1077,8 +1261,9 @@ export default function App() {
     const now = Date.now();
     const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
 
-    if (isCloudConnected && user && onlineNow && profileReadyUid !== user.uid) {
+    if (isCloudConnected && user && onlineNow && profileReadyUidRef.current !== user.uid) {
       await ensureUserProfile(user);
+      profileReadyUidRef.current = user.uid;
       setProfileReadyUid(user.uid);
     }
 
@@ -1205,8 +1390,9 @@ export default function App() {
 
       const cloudReady = Boolean(isCloudConnected && user);
       try {
-        if (cloudReady && user && profileReadyUid !== user.uid) {
+        if (cloudReady && user && profileReadyUidRef.current !== user.uid) {
           await ensureUserProfile(user);
+          profileReadyUidRef.current = user.uid;
           setProfileReadyUid(user.uid);
         }
         const synced = await syncQuizAttemptSubmission(activeUserId, cloudReady, pendingItem);
@@ -1233,7 +1419,7 @@ export default function App() {
         };
       }
     },
-    [activeUserId, isCloudConnected, profileReadyUid, user]
+    [activeUserId, isCloudConnected, user]
   );
 
   const handleReviewFlashcard = useCallback(
@@ -1263,6 +1449,238 @@ export default function App() {
           await deleteCloudFlashcard(user.uid, card.id);
         } else {
           void deleteCloudFlashcard(user.uid, card.id).catch(() => {});
+        }
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleAddTodo = useCallback(
+    async (payload: {
+      title: string;
+      notes?: string;
+      courseCode?: string;
+      noteId?: string;
+      noteTitle?: string;
+      scheduledDate: string;
+      timeSlot: TodoTimeSlot;
+      startTime?: string;
+      durationMinutes: number;
+      priority: TodoPriority;
+    }) => {
+      const now = Date.now();
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const item: StudyTodoItem = {
+        id: generateId('todo'),
+        ownerId: activeUserId,
+        visibility: 'private',
+        title: (payload.title.trim() || 'Study session').slice(0, VAULT_LIMITS.TITLE_MAX),
+        notes: payload.notes?.trim() ? payload.notes.trim().slice(0, VAULT_LIMITS.TODO_NOTES_MAX) : undefined,
+        courseCode: payload.courseCode?.trim()
+          ? normalizeCourseCode(payload.courseCode)
+          : undefined,
+        noteId: payload.noteId || undefined,
+        noteTitle: payload.noteTitle || undefined,
+        scheduledDate: payload.scheduledDate,
+        timeSlot: payload.timeSlot,
+        startTime: payload.startTime?.trim() || undefined,
+        durationMinutes: Math.max(5, Math.min(480, Math.round(payload.durationMinutes || 30))),
+        priority: payload.priority,
+        completed: false,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      setLocalTodos((prev) => [item, ...prev]);
+
+      if (isCloudConnected && user) {
+        if (onlineNow) {
+          if (profileReadyUidRef.current !== user.uid) {
+            await ensureUserProfile(user);
+            profileReadyUidRef.current = user.uid;
+            setProfileReadyUid(user.uid);
+          }
+          await createCloudTodo(user.uid, item);
+        } else {
+          void createCloudTodo(user.uid, item).catch(() => {});
+        }
+      }
+    },
+    [activeUserId, isCloudConnected, user]
+  );
+
+  const handleAddMultipleTodos = useCallback(
+    async (
+      items: Array<{
+        title: string;
+        notes?: string;
+        courseCode?: string;
+        noteId?: string;
+        noteTitle?: string;
+        scheduledDate: string;
+        timeSlot: TodoTimeSlot;
+        durationMinutes: number;
+        priority: TodoPriority;
+      }>
+    ) => {
+      if (items.length === 0) return;
+      const now = Date.now();
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const created: StudyTodoItem[] = items.map((payload, idx) => ({
+        id: generateId(`todo_${idx}`),
+        ownerId: activeUserId,
+        visibility: 'private',
+        title: (payload.title.trim() || 'Study session').slice(0, VAULT_LIMITS.TITLE_MAX),
+        notes: payload.notes?.trim() ? payload.notes.trim().slice(0, VAULT_LIMITS.TODO_NOTES_MAX) : undefined,
+        courseCode: payload.courseCode?.trim()
+          ? normalizeCourseCode(payload.courseCode)
+          : undefined,
+        noteId: payload.noteId || undefined,
+        noteTitle: payload.noteTitle || undefined,
+        scheduledDate: payload.scheduledDate,
+        timeSlot: payload.timeSlot,
+        durationMinutes: Math.max(5, Math.min(480, Math.round(payload.durationMinutes || 30))),
+        priority: payload.priority,
+        completed: false,
+        createdAtMs: now + idx,
+        updatedAtMs: now + idx,
+      }));
+      setLocalTodos((prev) => [...created, ...prev]);
+
+      if (isCloudConnected && user) {
+        if (onlineNow) {
+          if (profileReadyUidRef.current !== user.uid) {
+            await ensureUserProfile(user);
+            profileReadyUidRef.current = user.uid;
+            setProfileReadyUid(user.uid);
+          }
+          await Promise.all(created.map((item) => createCloudTodo(user.uid, item)));
+        } else {
+          for (const item of created) {
+            void createCloudTodo(user.uid, item).catch(() => {});
+          }
+        }
+      }
+    },
+    [activeUserId, isCloudConnected, user]
+  );
+
+  const handleToggleTodo = useCallback(
+    async (todo: StudyTodoItem) => {
+      const nextCompleted = !todo.completed;
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+      setLocalTodos((prev) =>
+        prev.map((t) =>
+          t.id === todo.id
+            ? {
+                ...t,
+                completed: nextCompleted,
+                completedAtMs: nextCompleted ? Date.now() : undefined,
+                updatedAtMs: Date.now(),
+              }
+            : t
+        )
+      );
+      if (isCloudConnected && user) {
+        if (onlineNow) {
+          await toggleCloudTodo(user.uid, todo.id, nextCompleted);
+        } else {
+          void toggleCloudTodo(user.uid, todo.id, nextCompleted).catch(() => {});
+        }
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleDeleteTodo = useCallback(
+    async (todo: StudyTodoItem) => {
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+      setLocalTodos((prev) => prev.filter((t) => t.id !== todo.id));
+      if (isCloudConnected && user) {
+        if (onlineNow) {
+          await deleteCloudTodo(user.uid, todo.id);
+        } else {
+          void deleteCloudTodo(user.uid, todo.id).catch(() => {});
+        }
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleAddAssessment = useCallback(
+    async (payload: {
+      courseCode: string;
+      title: string;
+      category: AssessmentCategory;
+      weightPercent: number;
+      scorePercent?: number;
+      completed: boolean;
+      dueDate?: string;
+    }) => {
+      const now = Date.now();
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const item: CourseAssessment = {
+        id: generateId('assess'),
+        ownerId: activeUserId,
+        courseCode: normalizeCourseCode(payload.courseCode),
+        title:
+          payload.title.trim().slice(0, VAULT_LIMITS.ASSESSMENT_TITLE_MAX) || 'Assessment',
+        category: payload.category,
+        weightPercent: Math.max(0.5, Math.min(100, Number(payload.weightPercent || 10))),
+        scorePercent:
+          typeof payload.scorePercent === 'number' && Number.isFinite(payload.scorePercent)
+            ? Math.max(0, Math.min(100, Number(payload.scorePercent)))
+            : undefined,
+        completed: Boolean(payload.completed),
+        dueDate: payload.dueDate || undefined,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      setLocalAssessments((prev) => [item, ...prev]);
+
+      if (isCloudConnected && user) {
+        if (onlineNow) {
+          if (profileReadyUidRef.current !== user.uid) {
+            await ensureUserProfile(user);
+            profileReadyUidRef.current = user.uid;
+            setProfileReadyUid(user.uid);
+          }
+          await createCloudAssessment(user.uid, item);
+        } else {
+          void createCloudAssessment(user.uid, item).catch(() => {});
+        }
+      }
+    },
+    [activeUserId, isCloudConnected, user]
+  );
+
+  const handleUpdateAssessment = useCallback(
+    async (assessment: CourseAssessment) => {
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const updated: CourseAssessment = {
+        ...assessment,
+        updatedAtMs: Date.now(),
+      };
+      setLocalAssessments((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      if (isCloudConnected && user) {
+        if (onlineNow) {
+          await updateCloudAssessment(user.uid, updated);
+        } else {
+          void updateCloudAssessment(user.uid, updated).catch(() => {});
+        }
+      }
+    },
+    [isCloudConnected, user]
+  );
+
+  const handleDeleteAssessment = useCallback(
+    async (assessment: CourseAssessment) => {
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+      setLocalAssessments((prev) => prev.filter((a) => a.id !== assessment.id));
+      if (isCloudConnected && user) {
+        if (onlineNow) {
+          await deleteCloudAssessment(user.uid, assessment.id);
+        } else {
+          void deleteCloudAssessment(user.uid, assessment.id).catch(() => {});
         }
       }
     },
@@ -1402,8 +1820,9 @@ export default function App() {
         (typeof navigator === 'undefined' || navigator.onLine !== false)
       ) {
         const persistToCloud = async () => {
-          if (profileReadyUid !== user.uid) {
+          if (profileReadyUidRef.current !== user.uid) {
             await ensureUserProfile(user);
+            profileReadyUidRef.current = user.uid;
             setProfileReadyUid(user.uid);
           }
           await saveCloudChatSession(user.uid, nextSession);
@@ -1422,7 +1841,6 @@ export default function App() {
       examCramMode,
       isCloudConnected,
       localChats,
-      profileReadyUid,
       user,
     ]
   );
@@ -1523,8 +1941,9 @@ export default function App() {
     if (!isCloudConnected || !user || importingGuest) return;
     setImportingGuest(true);
     try {
-      if (profileReadyUid !== user.uid) {
+      if (profileReadyUidRef.current !== user.uid) {
         await ensureUserProfile(user);
+        profileReadyUidRef.current = user.uid;
         setProfileReadyUid(user.uid);
       }
       const guestScoped = loadUserScopedLibrary('guest');
@@ -1555,6 +1974,27 @@ export default function App() {
         if (stored?.blob) {
           await saveFileBlob(user.uid, migratedId, stored.blob, note.contentText);
         }
+        const guestStudyPack = getCachedStudyPack('guest', note.id);
+        if (guestStudyPack) {
+          saveCachedStudyPack(user.uid, migratedId, {
+            title: guestStudyPack.title || migratedNote.title,
+            courseCode: guestStudyPack.courseCode || migratedNote.courseCode,
+            examBreakdown: guestStudyPack.examBreakdown,
+            topics: guestStudyPack.topics,
+            flashcards: guestStudyPack.flashcards,
+            quiz: guestStudyPack.quiz,
+          });
+        }
+        if (!guestStudyPack?.quiz?.questions?.length) {
+          const guestQuiz = getCachedQuiz('guest', note.id);
+          if (guestQuiz) {
+            saveCachedQuiz(user.uid, migratedId, guestQuiz);
+          }
+        }
+        const guestQuant = getCachedQuantLab('guest', note.id);
+        if (guestQuant) {
+          saveCachedQuantLab(user.uid, migratedId, guestQuant);
+        }
         await createCloudNote(migratedNote, user.uid);
         if (stored?.blob) {
           void uploadCloudNoteFile(user.uid, migratedNote, stored.blob).catch(() => {});
@@ -1569,9 +2009,26 @@ export default function App() {
           noteId: card.noteId ? noteIdMap.get(card.noteId) || card.noteId : undefined,
         });
       }
+      for (const todo of guestScoped.todos) {
+        await createCloudTodo(user.uid, {
+          ...todo,
+          id: generateId('todo'),
+          ownerId: user.uid,
+          noteId: todo.noteId ? noteIdMap.get(todo.noteId) || todo.noteId : undefined,
+        });
+      }
+      for (const item of guestScoped.assessments) {
+        await createCloudAssessment(user.uid, {
+          ...item,
+          id: generateId('assess'),
+          ownerId: user.uid,
+        });
+      }
       saveUserCourses('guest', []);
       saveUserNotes('guest', []);
       saveUserFlashcards('guest', []);
+      saveUserTodos('guest', []);
+      saveUserAssessments('guest', []);
       setGuestPendingNotesCount(0);
       pushToast('Moved guest handouts to your account.', 'success');
     } catch (err) {
@@ -1579,7 +2036,7 @@ export default function App() {
     } finally {
       setImportingGuest(false);
     }
-  }, [courses, importingGuest, isCloudConnected, profileReadyUid, pushToast, user]);
+  }, [courses, importingGuest, isCloudConnected, pushToast, user]);
 
   const handleDiscardGuestItems = useCallback(async () => {
     const guestScoped = loadUserScopedLibrary('guest');
@@ -1589,6 +2046,8 @@ export default function App() {
     saveUserCourses('guest', []);
     saveUserNotes('guest', []);
     saveUserFlashcards('guest', []);
+    saveUserTodos('guest', []);
+    saveUserAssessments('guest', []);
     setGuestPendingNotesCount(0);
   }, []);
 
@@ -1610,6 +2069,8 @@ export default function App() {
     setLocalChats(scoped.chats);
     setLocalQuizResults(scoped.quizResults);
     setLocalFlashcards(scoped.flashcards);
+    setLocalTodos(scoped.todos);
+    setLocalAssessments(scoped.assessments);
     pushToast('Demo session active — saved locally on this device.', 'info');
   }, [resetWorkspaceState, pushToast]);
 
@@ -1630,6 +2091,8 @@ export default function App() {
       setLocalChats(guestScoped.chats);
       setLocalQuizResults(guestScoped.quizResults);
       setLocalFlashcards(guestScoped.flashcards);
+      setLocalTodos(guestScoped.todos);
+      setLocalAssessments(guestScoped.assessments);
       pushToast('Exited demo session', 'info');
       return;
     }
@@ -1660,7 +2123,7 @@ export default function App() {
     <div className="min-h-screen overflow-x-hidden bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col">
       {/* Focused Single-Row Top Header */}
       <header className="sticky top-0 z-40 h-14 sm:h-16 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6">
-        <div className="max-w-4xl mx-auto h-full flex items-center justify-between gap-3">
+        <div className="max-w-5xl mx-auto h-full flex items-center justify-between gap-3">
           {/* Brand + Subtle Inline Offline Indicator */}
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 font-[family-name:var(--font-display)] whitespace-nowrap">
@@ -1676,15 +2139,15 @@ export default function App() {
                 className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
               >
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span>Saved Offline</span>
+                <span className="hidden sm:inline">Saved Offline</span>
               </span>
             )}
           </div>
 
-          {/* Desktop Navigation (Handouts, Ask AI, Flashcards, Feedback) */}
+          {/* Desktop Navigation (Handouts, Ask AI, Study Plan, Flashcards, Gradebook, Calculator, Feedback) */}
           <nav
             aria-label="Primary navigation"
-            className="hidden md:flex items-center h-full gap-5"
+            className="hidden md:flex items-center h-full gap-3 lg:gap-4"
           >
             <button
               type="button"
@@ -1693,7 +2156,7 @@ export default function App() {
                 setReaderState(null);
                 setFlashcardsModalState({ open: false });
               }}
-              className={`min-h-[44px] inline-flex items-center gap-1.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 activeWorkspaceView === 'library'
                   ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
@@ -1710,7 +2173,7 @@ export default function App() {
                 setReaderState(null);
                 setFlashcardsModalState({ open: false });
               }}
-              className={`min-h-[44px] inline-flex items-center gap-1.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 activeWorkspaceView === 'chat'
                   ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
@@ -1722,8 +2185,25 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => {
+                setActiveWorkspaceView('planner');
+                setReaderState(null);
+                setFlashcardsModalState({ open: false });
+              }}
+              className={`min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeWorkspaceView === 'planner'
+                  ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Calendar className="w-4 h-4 shrink-0" />
+              <span>Study Plan</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setFlashcardsModalState({ open: true })}
-              className="min-h-[44px] inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
+              className="min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
             >
               <Layers className="w-4 h-4 shrink-0" />
               <span>Flashcards{flashcards.length > 0 ? ` (${flashcards.length})` : ''}</span>
@@ -1731,8 +2211,26 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setGradebookState({ open: true })}
+              className="min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <GraduationCap className="w-4 h-4 shrink-0" />
+              <span>Gradebook</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCalculatorOpen(true)}
+              className="min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Calculator className="w-4 h-4 shrink-0" />
+              <span>Calculator</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setFeedbackModalState({ open: true, initialTab: 'feedback' })}
-              className="min-h-[44px] inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
+              className="min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
             >
               <MessageSquarePlus className="w-4 h-4 shrink-0" />
               <span>Feedback</span>
@@ -1910,6 +2408,21 @@ export default function App() {
               onCreateFlashcardFromResponse={handleCreateFlashcardFromResponse}
             />
           </Suspense>
+        ) : activeWorkspaceView === 'planner' ? (
+          <Suspense fallback={null}>
+            <StudyPlannerView
+              courses={courses}
+              notes={notes}
+              todos={todos}
+              isOnline={isOnline}
+              onAddTodo={handleAddTodo}
+              onAddMultipleTodos={handleAddMultipleTodos}
+              onToggleTodo={handleToggleTodo}
+              onDeleteTodo={handleDeleteTodo}
+              onOpenNote={(note) => setReaderState({ note, initialTab: 'breakdown' })}
+              onNotify={pushToast}
+            />
+          </Suspense>
         ) : (
           <LibraryView
             isCloudConnected={isCloudConnected}
@@ -1927,7 +2440,6 @@ export default function App() {
             dropError={dropError}
             onClearDropError={() => setDropError(null)}
             onDropHandout={handleDropHandout}
-            openPickerSignal={openPickerSignal}
             onOpenReader={(note, initialTab = 'breakdown') =>
               setReaderState({ note, initialTab })
             }
@@ -1938,14 +2450,62 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Bottom Nav Bar (>=44px tap height, 4 core actions) */}
+      {/* Mobile More Tools Drawer (Gradebook, Calculator + Math AI, Feedback) */}
+      {mobileToolsOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-40 bg-slate-950/50"
+          onClick={() => setMobileToolsOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="fixed bottom-16 inset-x-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-2xl p-2 grid grid-cols-1 gap-1"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setMobileToolsOpen(false);
+                setGradebookState({ open: true });
+              }}
+              className="min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <GraduationCap className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>Course Gradebook &amp; Exam Target</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileToolsOpen(false);
+                setCalculatorOpen(true);
+              }}
+              className="min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Calculator className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+              <span>Calculator &amp; AI Math Solver</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileToolsOpen(false);
+                setFeedbackModalState({ open: true, initialTab: 'feedback' });
+              }}
+              className="min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <MessageSquarePlus className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>Feedback &amp; Creator Contact</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Bottom Nav Bar (>=44px tap height, 5 core tabs) */}
       <nav
         aria-label="Mobile workspace navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 grid grid-cols-4"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 grid grid-cols-5"
       >
         <button
           type="button"
           onClick={() => {
+            setMobileToolsOpen(false);
             setActiveWorkspaceView('library');
             setReaderState(null);
             setFlashcardsModalState({ open: false });
@@ -1954,7 +2514,10 @@ export default function App() {
           className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
             activeWorkspaceView === 'library' &&
             !flashcardsModalState.open &&
-            !feedbackModalState.open
+            !gradebookState.open &&
+            !calculatorOpen &&
+            !feedbackModalState.open &&
+            !mobileToolsOpen
               ? 'text-[#2563EB] dark:text-blue-400'
               : 'text-slate-600 dark:text-slate-300'
           }`}
@@ -1966,6 +2529,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
+            setMobileToolsOpen(false);
             setActiveWorkspaceView('chat');
             setReaderState(null);
             setFlashcardsModalState({ open: false });
@@ -1974,7 +2538,10 @@ export default function App() {
           className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
             activeWorkspaceView === 'chat' &&
             !flashcardsModalState.open &&
-            !feedbackModalState.open
+            !gradebookState.open &&
+            !calculatorOpen &&
+            !feedbackModalState.open &&
+            !mobileToolsOpen
               ? 'text-[#2563EB] dark:text-blue-400'
               : 'text-slate-600 dark:text-slate-300'
           }`}
@@ -1985,7 +2552,34 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => setFlashcardsModalState({ open: true })}
+          onClick={() => {
+            setMobileToolsOpen(false);
+            setActiveWorkspaceView('planner');
+            setReaderState(null);
+            setFlashcardsModalState({ open: false });
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+            activeWorkspaceView === 'planner' &&
+            !flashcardsModalState.open &&
+            !gradebookState.open &&
+            !calculatorOpen &&
+            !feedbackModalState.open &&
+            !mobileToolsOpen
+              ? 'text-[#2563EB] dark:text-blue-400'
+              : 'text-slate-600 dark:text-slate-300'
+          }`}
+        >
+          <Calendar className="w-4 h-4 shrink-0" />
+          <span>Plan</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMobileToolsOpen(false);
+            setFlashcardsModalState({ open: true });
+          }}
           className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
             flashcardsModalState.open
               ? 'text-[#2563EB] dark:text-blue-400'
@@ -1993,20 +2587,23 @@ export default function App() {
           }`}
         >
           <Layers className="w-4 h-4 shrink-0" />
-          <span>Flashcards</span>
+          <span>Cards</span>
         </button>
 
         <button
           type="button"
-          onClick={() => setFeedbackModalState({ open: true, initialTab: 'feedback' })}
+          onClick={() => setMobileToolsOpen((o) => !o)}
           className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+            mobileToolsOpen ||
+            gradebookState.open ||
+            calculatorOpen ||
             feedbackModalState.open
               ? 'text-[#2563EB] dark:text-blue-400'
               : 'text-slate-600 dark:text-slate-300'
           }`}
         >
-          <MessageSquarePlus className="w-4 h-4 shrink-0" />
-          <span>Feedback</span>
+          <Menu className="w-4 h-4 shrink-0" />
+          <span>More</span>
         </button>
       </nav>
 
@@ -2043,6 +2640,33 @@ export default function App() {
             onCreateFlashcard={handleCreateFlashcard}
             onReviewFlashcard={handleReviewFlashcard}
             onDeleteFlashcard={handleDeleteFlashcard}
+          />
+        )}
+
+        {gradebookState.open && (
+          <CourseGradebookModal
+            open={gradebookState.open}
+            courses={courses}
+            assessments={assessments}
+            initialCourseCode={gradebookState.courseCode}
+            onClose={() => setGradebookState({ open: false })}
+            onAddAssessment={handleAddAssessment}
+            onUpdateAssessment={handleUpdateAssessment}
+            onDeleteAssessment={handleDeleteAssessment}
+            onAddToPlanner={handleAddTodo}
+          />
+        )}
+
+        {calculatorOpen && (
+          <CalculatorDrawer
+            open={calculatorOpen}
+            onClose={() => setCalculatorOpen(false)}
+            onAskTutor={(questionText) => {
+              setCalculatorOpen(false);
+              setDraftPrompt(questionText);
+              setActiveWorkspaceView('chat');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         )}
 

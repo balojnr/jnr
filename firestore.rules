@@ -334,8 +334,8 @@ service cloud.firestore {
     // Collection: /users/{userId} (Strict Per-User Isolation)
     // -------------------------------------------------------------------------
     match /users/{userId} {
-      allow get: if isValidId(userId) && isOwnerUid(userId);
-      allow list: if false;
+      allow get: if isValidId(userId) && (isOwnerUid(userId) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isValidId(userId)
         && isOwnerUid(userId)
         && isValidUserProfile(incoming(), userId)

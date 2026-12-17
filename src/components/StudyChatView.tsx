@@ -67,11 +67,18 @@ interface StudyChatViewProps {
   ) => Promise<void> | void;
 }
 
+const GENERAL_STARTER_CHIPS = [
+  'Explain a hard concept like I am a beginner',
+  'Quiz me with 5 university exam questions',
+  'Help me build an exam revision strategy',
+  'Walk me through a practice problem step-by-step',
+];
+
 const SINGLE_NOTE_CHIPS = [
   'Explain the hardest concepts simply',
   'Quiz me with 5 exam questions',
   'Walk me through a practice problem step-by-step',
-  'Summarize key takeaways',
+  'Highlight common exam traps in this note',
 ];
 
 export function StudyChatView({
@@ -128,6 +135,7 @@ export function StudyChatView({
   const prevActiveChatIdRef = useRef<string | null>(activeChatId);
 
   const lastSentDraftRef = useRef<string | null>(null);
+  const lastFailedPromptRef = useRef<string | null>(null);
 
   useEffect(() => {
     const prev = prevActiveChatIdRef.current;
@@ -185,6 +193,9 @@ export function StudyChatView({
   }, [attachedNotes]);
 
   const starterChips = useMemo(() => {
+    if (attachedNotes.length === 0) {
+      return GENERAL_STARTER_CHIPS;
+    }
     if (isMultiOrCram) {
       const targetScope = attachedCourseLabel ? `all my ${attachedCourseLabel} notes` : 'all my selected notes';
       return [
@@ -195,7 +206,7 @@ export function StudyChatView({
       ];
     }
     return SINGLE_NOTE_CHIPS;
-  }, [isMultiOrCram, attachedCourseLabel]);
+  }, [attachedNotes.length, isMultiOrCram, attachedCourseLabel]);
 
   const filteredPickerNotes = useMemo(() => {
     const q = pickerSearch.trim().toLowerCase();
@@ -270,6 +281,7 @@ export function StudyChatView({
       );
 
       if (accumulatedAssistantText.trim()) {
+        lastFailedPromptRef.current = null;
         const finalizedHistory: ChatMessage[] = [
           ...conversationHistory,
           {
@@ -278,9 +290,16 @@ export function StudyChatView({
           },
         ];
         onPersistChatTurn(finalizedHistory);
+      } else {
+        lastFailedPromptRef.current = prompt;
+        setError('KlasVault AI did not return a response. Tap Retry below.');
+        onMessagesChange((prev) =>
+          prev.filter((m) => !(m.id === assistantId && m.text.trim() === ''))
+        );
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
+        lastFailedPromptRef.current = prompt;
         const msg = formatExactError(err) || 'Unable to get a response.';
         setError(msg);
         onMessagesChange((prev) =>
@@ -828,25 +847,50 @@ export function StudyChatView({
         <div ref={scrollBottomRef} />
       </div>
 
-      {/* Error Alert */}
+      {/* Error Alert with 1-Tap Retry */}
       {error && (
         <div
           role="alert"
-          className="mb-2 px-3.5 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3 shrink-0"
+          className="mb-2 px-3.5 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2 shrink-0"
         >
-          <span>{error}</span>
-          <button
-            type="button"
-            onClick={() => setError(null)}
-            className="min-h-[44px] px-2 underline shrink-0 cursor-pointer"
-          >
-            Dismiss
-          </button>
+          <span className="min-w-0 flex-1">{error}</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {lastFailedPromptRef.current && isOnline && !streaming && (
+              <button
+                type="button"
+                onClick={() => {
+                  const retryPrompt = lastFailedPromptRef.current;
+                  if (!retryPrompt) return;
+                  lastFailedPromptRef.current = null;
+                  onMessagesChange((prev) => {
+                    const last = prev[prev.length - 1];
+                    if (last?.role === 'user' && last.text === retryPrompt) {
+                      return prev.slice(0, -1);
+                    }
+                    return prev;
+                  });
+                  setInput(retryPrompt);
+                  setError(null);
+                  void sendMessage(retryPrompt);
+                }}
+                className="min-h-[44px] px-3 rounded-md font-semibold bg-red-600 text-white hover:bg-red-700 cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="min-h-[44px] px-2 underline shrink-0 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
-      {/* Starter Chips (shown when notes are attached) */}
-      {attachedNotes.length > 0 && !streaming && isOnline && (
+      {/* Starter Chips */}
+      {!streaming && isOnline && (attachedNotes.length > 0 || messages.length === 0) && (
         <div className="flex items-center gap-2 overflow-x-auto pb-2.5 shrink-0">
           {starterChips.map((chip) => (
             <button
