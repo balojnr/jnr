@@ -52,7 +52,6 @@ const WHATSAPP_URL =
 const DIRECT_EMAIL_ADDRESS = 'bisola.balogun20@gmail.com';
 const DIRECT_MAILTO_URL =
   'mailto:bisola.balogun20@gmail.com?subject=KlasVault%20Feedback%20%2F%20Support';
-const TIKTOK_URL = 'https://www.tiktok.com/@cravingshot';
 const CREATOR_PHONE = '09012852504';
 const MAX_MESSAGE_CHARS = 1000;
 
@@ -580,24 +579,6 @@ export function FeedbackContactModal({
                   </button>
                 </div>
 
-                {/* TikTok Link */}
-                <a
-                  href={TIKTOK_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#111827] hover:border-[#2563EB]/50 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                      TikTok · @cravingshot
-                    </p>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                      Product updates &amp; campus tips
-                    </p>
-                  </div>
-                  <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                </a>
-
                 {/* Share KlasVault Link */}
                 <button
                   type="button"
@@ -732,14 +713,17 @@ export function FeedbackContactModal({
               const now = Date.now();
               const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
               const twentyFourHoursMs = 24 * 60 * 60 * 1000;
-              const active7d = adminUsers.filter(
+              const isFounderAccount = (email?: string) =>
+                email?.trim().toLowerCase() === DIRECT_EMAIL_ADDRESS;
+              const studentUsers = adminUsers.filter((u) => !isFounderAccount(u.email));
+              const active7dStudents = studentUsers.filter(
                 (u) => (u.lastActiveAtMs ?? u.createdAtMs ?? 0) >= now - sevenDaysMs
               ).length;
-              const active24h = adminUsers.filter(
+              const active24hStudents = studentUsers.filter(
                 (u) => (u.lastActiveAtMs ?? u.createdAtMs ?? 0) >= now - twentyFourHoursMs
               ).length;
-              const totalUploads = adminUsers.reduce((acc, u) => acc + u.totalUploads, 0);
-              const totalQuizzes = adminUsers.reduce((acc, u) => acc + u.quizzesCompleted, 0);
+              const studentUploads = studentUsers.reduce((acc, u) => acc + u.totalUploads, 0);
+              const studentQuizzes = studentUsers.reduce((acc, u) => acc + u.quizzesCompleted, 0);
 
               const formatActivity = (ms?: number) => {
                 if (!ms) return 'No timestamp';
@@ -756,7 +740,7 @@ export function FeedbackContactModal({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                      Signed-up accounts &amp; pitch traction
+                      Firestore-synced accounts (excl. you in student metrics)
                     </span>
                     <button
                       type="button"
@@ -778,6 +762,10 @@ export function FeedbackContactModal({
                     </button>
                   </div>
 
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#1E293B] rounded-lg px-3 py-2 leading-relaxed">
+                    This list reads Firestore <span className="font-mono">users</span> profiles (not Firebase Auth directly). Anyone who signed in before the Firestore rules fix will appear here automatically on their next visit.
+                  </p>
+
                   {error && (
                     <p
                       role="alert"
@@ -789,35 +777,38 @@ export function FeedbackContactModal({
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                     <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5">
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Total Users</p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Synced Profiles</p>
                       <p className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
                         {adminUsers.length}
                       </p>
+                      <p className="text-[10px] text-slate-400 font-mono tabular-nums">
+                        {studentUsers.length} excl. you
+                      </p>
                     </div>
                     <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5">
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Active (7d)</p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Students (7d)</p>
                       <p className="text-lg font-bold font-mono tabular-nums text-[#2563EB] dark:text-blue-400">
-                        {active7d}
+                        {active7dStudents}
                       </p>
                     </div>
                     <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5">
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Active (24h)</p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Students (24h)</p>
                       <p className="text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                        {active24h}
+                        {active24hStudents}
                       </p>
                     </div>
                     <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5">
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Handouts Saved</p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Student Docs</p>
                       <p className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                        {totalUploads}
+                        {studentUploads}
                       </p>
                     </div>
                     <div className="rounded-xl border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0B1120] p-2.5 col-span-1 sm:col-span-2">
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Quizzes Completed
+                        Student Quizzes Completed
                       </p>
                       <p className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                        {totalQuizzes}
+                        {studentQuizzes}
                       </p>
                     </div>
                   </div>

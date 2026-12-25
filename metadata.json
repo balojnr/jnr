@@ -1,6 +1,6 @@
 {
   "name": "KlasVault",
-  "description": "Personal intelligent document vault with AI-powered extraction, structured summaries, folder organization, and vault-wide Q&A.",
+  "description": "Turn PDF, DOCX, and PPTX lecture handouts into exam breakdowns, flashcards, and 5-question quizzes offline on KlasVault.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

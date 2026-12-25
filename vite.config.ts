@@ -200,6 +200,7 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'sw-share-target.js',
         ],
         manifest: {
           id: '/',
@@ -213,6 +214,39 @@ export default defineConfig(() => {
           orientation: 'any',
           start_url: '/',
           scope: '/',
+          share_target: {
+            action: '/share-target',
+            method: 'POST',
+            enctype: 'multipart/form-data',
+            params: {
+              title: 'title',
+              text: 'text',
+              files: [
+                {
+                  name: 'handout',
+                  accept: [
+                    'application/pdf',
+                    '.pdf',
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    '.docx',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    '.pptx',
+                    'text/plain',
+                    '.txt',
+                    'text/markdown',
+                    '.md',
+                    'text/csv',
+                    '.csv',
+                    'image/*',
+                    '.png',
+                    '.jpg',
+                    '.jpeg',
+                    '.webp',
+                  ],
+                },
+              ],
+            },
+          },
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -235,10 +269,16 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          importScripts: ['/sw-share-target.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/robots\.txt$/, /^\/sitemap\.xml$/],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/share-target$/,
+            /^\/robots\.txt$/,
+            /^\/sitemap\.xml$/,
+          ],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

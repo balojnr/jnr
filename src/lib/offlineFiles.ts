@@ -1,8 +1,10 @@
 import {
   sanitizeId,
+  type ChatMessage,
   type QuantLabResponse,
   type QuizResponse,
   type StudyPackFlashcard,
+  type StudyPackPlanTask,
 } from '../types/vault';
 
 export const OFFLINE_IDB_NAME = 'klasvault_user_blobs_db';
@@ -61,6 +63,7 @@ export interface CachedStudyPack {
   topics: string[];
   flashcards: StudyPackFlashcard[];
   quiz: QuizResponse;
+  studyPlan?: StudyPackPlanTask[];
   cachedAtMs: number;
 }
 
@@ -69,6 +72,7 @@ const memoryFilesFallback = new Map<string, OfflineFileRecord>();
 const memoryQuizFallback = new Map<string, Record<string, CachedQuizEntry>>();
 const memoryQuantFallback = new Map<string, Record<string, CachedQuantEntry>>();
 const memoryStudyPackFallback = new Map<string, Record<string, CachedStudyPack>>();
+const memoryNoteChatFallback = new Map<string, Record<string, ChatMessage[]>>();
 
 const cacheListeners = new Set<(userId?: string) => void>();
 
@@ -235,6 +239,12 @@ export async function deleteOfflineFile(userId: string, noteId: string): Promise
   if (quants[noteId]) {
     delete quants[noteId];
     writeLocalJsonMap(quantKey, quants, memoryQuantFallback);
+  }
+  const chatKey = cachedNoteChatsStorageKey(userId);
+  const noteChats = readLocalJsonMap<ChatMessage[]>(chatKey, memoryNoteChatFallback);
+  if (noteChats[noteId]) {
+    delete noteChats[noteId];
+    writeLocalJsonMap(chatKey, noteChats, memoryNoteChatFallback);
   }
 
   notifyOfflineCacheChange(userId);
@@ -438,6 +448,9 @@ export function saveCachedStudyPack(
 ): void {
   if (!noteId) return;
   const cachedAtMs = Date.now();
+  const key = cachedStudyPacksStorageKey(userId);
+  const current = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
+  const existingStudyPlan = current[noteId]?.studyPlan;
   const entry: CachedStudyPack = {
     noteId,
     title: pack.title,
@@ -446,11 +459,14 @@ export function saveCachedStudyPack(
     topics: Array.isArray(pack.topics) ? pack.topics : [],
     flashcards: Array.isArray(pack.flashcards) ? pack.flashcards : [],
     quiz: pack.quiz || { questions: [] },
+    ...(Array.isArray(pack.studyPlan)
+      ? { studyPlan: pack.studyPlan }
+      : existingStudyPlan
+      ? { studyPlan: existingStudyPlan }
+      : {}),
     cachedAtMs,
   };
 
-  const key = cachedStudyPacksStorageKey(userId);
-  const current = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
   current[noteId] = entry;
   writeLocalJsonMap(key, current, memoryStudyPackFallback);
 
@@ -489,6 +505,28 @@ export function saveCachedStudyPack(
   notifyOfflineCacheChange(userId);
 }
 
+export function updateCachedStudyPackPlan(
+  userId: string,
+  noteId: string,
+  studyPlan: StudyPackPlanTask[],
+  meta?: { title?: string; courseCode?: string }
+): void {
+  if (!noteId) return;
+  const key = cachedStudyPacksStorageKey(userId);
+  const current = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
+  const existing = current[noteId];
+  const nextPack: Omit<CachedStudyPack, 'noteId' | 'cachedAtMs'> = {
+    title: existing?.title || meta?.title || 'Lecture Handout',
+    courseCode: existing?.courseCode || meta?.courseCode || 'GENERAL',
+    examBreakdown: existing?.examBreakdown || '',
+    topics: existing?.topics || [],
+    flashcards: existing?.flashcards || [],
+    quiz: existing?.quiz || { questions: [] },
+    studyPlan,
+  };
+  saveCachedStudyPack(userId, noteId, nextPack);
+}
+
 export async function hydrateOfflineStudyPacks(userId: string): Promise<string[]> {
   if (!userId || typeof indexedDB === 'undefined') {
     return listCachedStudyPackNoteIds(userId);
@@ -511,7 +549,8 @@ export async function hydrateOfflineStudyPacks(userId: string): Promise<string[]
       const current = readLocalJsonMap<CachedStudyPack>(key, memoryStudyPackFallback);
       const qKey = cachedQuizzesStorageKey(userId);
       const quizzes = readLocalJsonMap<CachedQuizEntry>(qKey, memoryQuizFallback);
-      let changed = false;
+      let packsChanged = false;
+      let quizzesChanged = false;
 
       for (const row of rows) {
         if (!row.noteId) continue;
@@ -525,9 +564,14 @@ export async function hydrateOfflineStudyPacks(userId: string): Promise<string[]
             topics: Array.isArray(row.topics) ? row.topics : [],
             flashcards: Array.isArray(row.flashcards) ? row.flashcards : [],
             quiz: row.quiz || { questions: [] },
+            ...(Array.isArray(row.studyPlan)
+              ? { studyPlan: row.studyPlan }
+              : existing?.studyPlan
+              ? { studyPlan: existing.studyPlan }
+              : {}),
             cachedAtMs: row.cachedAtMs || Date.now(),
           };
-          changed = true;
+          packsChanged = true;
         }
         if (row.quiz?.questions?.length && !quizzes[row.noteId]) {
           quizzes[row.noteId] = {
@@ -535,11 +579,14 @@ export async function hydrateOfflineStudyPacks(userId: string): Promise<string[]
             noteId: row.noteId,
             cachedAtMs: row.cachedAtMs || Date.now(),
           };
+          quizzesChanged = true;
         }
       }
 
-      if (changed) {
+      if (packsChanged) {
         writeLocalJsonMap(key, current, memoryStudyPackFallback);
+      }
+      if (quizzesChanged) {
         writeLocalJsonMap(qKey, quizzes, memoryQuizFallback);
       }
     }
@@ -564,9 +611,43 @@ export function listCachedStudyPackNoteIds(userId: string): string[] {
     const entry = map[id];
     return Boolean(
       entry &&
-        (entry.examBreakdown || entry.flashcards?.length || entry.quiz?.questions?.length)
+        (entry.examBreakdown ||
+          entry.flashcards?.length ||
+          entry.quiz?.questions?.length ||
+          entry.studyPlan?.length)
     );
   });
+}
+
+function cachedNoteChatsStorageKey(userId: string): string {
+  return `klasvault_${getSafeOwner(userId)}_note_chats`;
+}
+
+export function getNoteChatHistory(userId: string, noteId: string): ChatMessage[] {
+  if (!noteId) return [];
+  const key = cachedNoteChatsStorageKey(userId);
+  const map = readLocalJsonMap<ChatMessage[]>(key, memoryNoteChatFallback);
+  const list = map[noteId];
+  return Array.isArray(list) ? list : [];
+}
+
+export function saveNoteChatHistory(
+  userId: string,
+  noteId: string,
+  messages: ChatMessage[]
+): void {
+  if (!noteId) return;
+  const key = cachedNoteChatsStorageKey(userId);
+  const map = readLocalJsonMap<ChatMessage[]>(key, memoryNoteChatFallback);
+  if (messages.length === 0) {
+    if (map[noteId]) {
+      delete map[noteId];
+      writeLocalJsonMap(key, map, memoryNoteChatFallback);
+    }
+    return;
+  }
+  map[noteId] = messages.slice(-40);
+  writeLocalJsonMap(key, map, memoryNoteChatFallback);
 }
 
 export function saveCachedQuantLab(userId: string, noteId: string, quant: QuantLabResponse): void {
@@ -595,3 +676,67 @@ export function listCachedQuantNoteIds(userId: string): string[] {
   const map = readLocalJsonMap<CachedQuantEntry>(key, memoryQuantFallback);
   return Object.keys(map).filter((id) => Boolean(map[id]?.problem?.prompt));
 }
+
+export interface InProgressQuizSession {
+  noteId: string;
+  attemptId: string;
+  currentIdx: number;
+  answers: Record<number, number>;
+  timedMode: boolean;
+  elapsedSeconds: number;
+  updatedAtMs: number;
+}
+
+const memoryInProgressQuizFallback = new Map<string, Record<string, InProgressQuizSession>>();
+
+function inProgressQuizStorageKey(userId: string): string {
+  return `klasvault_${getSafeOwner(userId)}_in_progress_quizzes`;
+}
+
+export function saveInProgressQuiz(
+  userId: string,
+  session: Omit<InProgressQuizSession, 'updatedAtMs'>
+): void {
+  if (!session.noteId) return;
+  const key = inProgressQuizStorageKey(userId);
+  const map = readLocalJsonMap<InProgressQuizSession>(key, memoryInProgressQuizFallback);
+  map[session.noteId] = {
+    ...session,
+    updatedAtMs: Date.now(),
+  };
+  writeLocalJsonMap(key, map, memoryInProgressQuizFallback);
+}
+
+export function getInProgressQuiz(
+  userId: string,
+  noteId: string
+): InProgressQuizSession | null {
+  if (!noteId) return null;
+  const key = inProgressQuizStorageKey(userId);
+  const map = readLocalJsonMap<InProgressQuizSession>(key, memoryInProgressQuizFallback);
+  const entry = map[noteId];
+  if (!entry || typeof entry.currentIdx !== 'number') return null;
+  return entry;
+}
+
+export function clearInProgressQuiz(userId: string, noteId: string): void {
+  if (!noteId) return;
+  const key = inProgressQuizStorageKey(userId);
+  const map = readLocalJsonMap<InProgressQuizSession>(key, memoryInProgressQuizFallback);
+  if (map[noteId]) {
+    delete map[noteId];
+    writeLocalJsonMap(key, map, memoryInProgressQuizFallback);
+  }
+}
+
+export async function removeNotesOfflineCache(
+  userId: string,
+  noteIds: string[]
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(noteIds.filter(Boolean)));
+  for (const id of uniqueIds) {
+    await deleteOfflineFile(userId, id);
+  }
+  return uniqueIds.length;
+}
+

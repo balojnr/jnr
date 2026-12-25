@@ -21,6 +21,94 @@
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes kv-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes kv-sheet-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes kv-scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes kv-tab-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.kv-fade-up {
+  animation: kv-fade-up 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.kv-sheet-up {
+  animation: kv-sheet-up 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.kv-scale-in {
+  animation: kv-scale-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.kv-tab-enter {
+  animation: kv-tab-enter 170ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.kv-pressable {
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 160ms ease, border-color 160ms ease, color 160ms ease, opacity 160ms ease;
+}
+
+.kv-pressable:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.kv-card-interactive {
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms ease, background-color 180ms ease;
+}
+
+.kv-card-interactive:hover {
+  transform: translate3d(0, -2px, 0);
+}
+
+.kv-card-interactive:active {
+  transform: scale(0.99);
+}
+
+.kv-surface {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 32px -18px rgba(37, 99, 235, 0.14);
+}
+
+.dark .kv-surface {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 14px 32px -18px rgba(0, 0, 0, 0.55);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

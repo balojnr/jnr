@@ -93,64 +93,73 @@ async function runEnsureUserProfile(user: User): Promise<void> {
   const photoURL = (user.photoURL || '').trim().slice(0, VAULT_LIMITS.PHOTO_URL_MAX);
   const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
-  try {
-    let snap = null;
-    if (isOffline) {
-      try {
-        snap = await getDoc(ref);
-      } catch {
-        snap = null;
-      }
-      // Return immediately while offline so queued Firestore reads/writes work via persistent cache
-      return;
-    }
-
+  if (isOffline) {
     try {
-      snap = await getDocFromServer(ref);
-    } catch (readErr) {
-      if (!isFirestoreUnavailableError(readErr)) {
-        throw readErr;
-      }
-      try {
-        snap = await getDoc(ref);
-      } catch {
-        snap = null;
-      }
+      await getDoc(ref);
+    } catch {
+      // Offline cache may not be warmed yet; skip network write while offline.
     }
+    return;
+  }
 
-    if (!snap || !snap.exists()) {
-      await setDoc(
-        ref,
-        {
-          uid: user.uid,
-          email,
-          displayName,
-          photoURL,
-          lastActiveAt: serverTimestamp(),
-          totalUploads: 0,
-          quizzesCompleted: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
+  let snap = null;
+  try {
+    snap = await getDocFromServer(ref);
+  } catch (readErr) {
+    if (!isFirestoreUnavailableError(readErr)) {
+      handleFirestoreError(readErr, OperationType.GET, path);
+    }
+    try {
+      snap = await getDoc(ref);
+    } catch {
+      // Cannot confirm whether the profile already exists; do not overwrite existing counters/createdAt.
       return;
     }
+    if (!snap || !snap.exists()) {
+      // Server was unreachable and no cached profile exists yet; retry once back online.
+      return;
+    }
+  }
 
-    const existingData = snap.data();
-    const updatePayload: Record<string, unknown> = {
+  if (!snap.exists()) {
+    const createPayload: Record<string, unknown> = {
+      uid: user.uid,
       email,
       displayName,
-      photoURL,
       lastActiveAt: serverTimestamp(),
+      totalUploads: 0,
+      quizzesCompleted: 0,
+      createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
-    if (!existingData?.createdAt) {
-      updatePayload.createdAt = serverTimestamp();
+    if (photoURL) {
+      createPayload.photoURL = photoURL;
     }
+    try {
+      await setDoc(ref, createPayload);
+      return;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  const existingData = snap.data();
+  const updatePayload: Record<string, unknown> = {
+    email,
+    displayName,
+    lastActiveAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (photoURL) {
+    updatePayload.photoURL = photoURL;
+  }
+  if (!existingData?.createdAt) {
+    updatePayload.createdAt = serverTimestamp();
+  }
+  try {
     await updateDoc(ref, updatePayload);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -696,33 +705,37 @@ export async function saveCloudChatSession(
 
   const title = (session.title.trim() || 'Study Chat').slice(0, VAULT_LIMITS.TITLE_MAX);
 
+  let snap = null;
   try {
-    let snap = null;
-    try {
-      snap = await getDoc(ref);
-    } catch (readErr) {
-      if (!isFirestoreUnavailableError(readErr)) {
-        throw readErr;
-      }
-      snap = null;
+    snap = await getDoc(ref);
+  } catch (readErr) {
+    if (!isFirestoreUnavailableError(readErr)) {
+      handleFirestoreError(readErr, OperationType.GET, path);
     }
+    snap = null;
+  }
 
-    if (!snap || !snap.exists()) {
-      await setDoc(
-        ref,
-        {
-          ownerId: safeUid,
-          visibility: session.visibility || 'private',
-          title,
-          examCramMode: Boolean(session.examCramMode),
-          attachmentNoteIds: sanitizedAttachmentIds,
-          messages: sanitizedMessages,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    } else {
+  if (!snap) {
+    return;
+  }
+
+  if (!snap.exists()) {
+    try {
+      await setDoc(ref, {
+        ownerId: safeUid,
+        visibility: session.visibility || 'private',
+        title,
+        examCramMode: Boolean(session.examCramMode),
+        attachmentNoteIds: sanitizedAttachmentIds,
+        messages: sanitizedMessages,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
       await updateDoc(ref, {
         title,
         examCramMode: Boolean(session.examCramMode),
@@ -731,9 +744,9 @@ export async function saveCloudChatSession(
         visibility: session.visibility || 'private',
         updatedAt: serverTimestamp(),
       });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -1258,7 +1271,8 @@ export async function streamStudyChat(
   signal?: AbortSignal,
   onStatus?: (status: string) => void,
   examCramMode?: boolean,
-  sessionCache?: ChatSessionCache
+  sessionCache?: ChatSessionCache,
+  strictNoteMode?: boolean
 ): Promise<void> {
   const sigById = new Map<string, string>();
   for (const att of attachments) {
@@ -1298,6 +1312,7 @@ export async function streamStudyChat(
         body: JSON.stringify({
           sessionId: sessionCache?.sessionId,
           examCramMode: Boolean(examCramMode),
+          strictNoteMode: Boolean(strictNoteMode),
           messages: messages.map((m) => ({ role: m.role, text: m.text })),
           attachments: attachments.map((a) => {
             const sig = sigById.get(a.id) || getAttachmentSignature(a);

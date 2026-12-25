@@ -58,6 +58,7 @@ interface ChatRequestBody {
   messages?: ChatMessageInput[];
   attachments?: ChatAttachmentInput[];
   examCramMode?: boolean;
+  strictNoteMode?: boolean;
 }
 
 interface PracticeNoteRequestBody {
@@ -1216,22 +1217,27 @@ export function createApiApp(): Express {
 
       const instructions = [
         `Analyze the university lecture handout "${fileName}" (Course: ${courseCode}).`,
+        'Adapt intelligently to the exact academic level and discipline of the uploaded handout across ALL university levels (100L foundation, 200L–400L core, 500L honours/engineering/law, or postgraduate — covering Sciences, Engineering, Medicine, Law, Arts, Humanities, Economics, Finance, Accounting, and Management Sciences).',
         'Notice the handout may include page or slide markers like [Page N] or [Slide N]. Cite exact page or slide numbers wherever present.',
         'Return clean JSON matching these strict university exam standards:',
         '- title: Concise lecture handout title (<= 140 chars).',
         '- topics: 3 to 5 concise exam topic tags (no # prefix, each <= 32 chars).',
-        '- examBreakdown: High-signal university exam study guide in Markdown using EXACTLY these three sections: "## Core Concepts", "## Key Formulas & Definitions", and "## Common Exam Traps". Cite exact [Page N] or [Slide N] markers next to claims, formulas, and traps. Use clean Unicode math notation (×, ÷, −, ², √, ≥, ≤) and never output raw $ LaTeX.',
+        '- examBreakdown: High-signal Test-on-Test Survival guide in Markdown using EXACTLY these three sections: "## Core Concepts", "## Key Formulas & Definitions", and "## Common Exam Traps".',
+        '  * Inside "## Core Concepts": focus on testable principles, causal mechanisms, legal/theoretical rules, and lecturer-emphasized distinctions with exact [Page N] or [Slide N] citations.',
+        '  * Inside "## Key Formulas & Definitions": state exact definitions/theorems lecturers grade word-for-word, list every key formula with variable definitions and units, AND include at least one complete worked step-by-step calculation when quantitative methods appear in the handout.',
+        '  * Inside "## Common Exam Traps": highlight classic test trick questions (e.g., sign errors, boundary conditions, exception clauses, unit mismatches, conflated concepts) citing exact [Page N] or [Slide N] markers.',
+        '  * Use clean Unicode math notation (×, ÷, −, ², √, ≥, ≤) and NEVER output raw $ LaTeX.',
         resolvedText
           ? ''
           : '- transcribedText: Cleanly formatted readable transcription of the key lecture content from the uploaded whiteboard/image (up to 25,000 chars).',
-        '- flashcards: Generate between 8 and 12 concise active-recall flashcards (aim for 10). Focus on conceptual "why/how" mechanisms, edge cases, boundary conditions, and formula applications—avoid trivial vocabulary unless critical for exams.',
-        '- questions: Exactly 5 university exam-difficulty MCQs mixing conceptual application, scenario analysis, and quantitative/problem-solving questions where applicable. Every question MUST include:',
-        '  * id: short identifier (e.g., "q1")',
-        '  * question: clear, unambiguous university exam stem',
-        '  * options: array of exactly 4 plausible, distinct choices (strong distractors based on common student misconceptions)',
-        '  * correctIndex: integer 0-3',
-        '  * sourceRef: exact handout citation such as "Slide 14", "Page 3", or section title',
-        '  * explanation: clear 2-4 sentence explanation detailing BOTH why the correct answer is right AND specifically why each of the other 3 distractor options is wrong or incomplete.',
+        '- flashcards: Generate between 8 and 12 concise active-recall flashcards (aim for 10). Focus on exact graded definitions, worked formula steps, mechanisms, and edge-case traps—avoid shallow trivia.',
+        '- questions: Generate EXACTLY 5 complex, multi-step university exam-difficulty MCQs (EVERY single question Q1 through Q5 must be genuinely challenging — zero easy 1-step recall). Question-by-question structure:',
+        '  * Q1: Multi-step numerical computation OR formal multi-condition rule evaluation.',
+        '  * Q2: Real-world or laboratory/legal/financial scenario analysis with competing variables and an embedded distractor.',
+        '  * Q3: Edge-case / exception trap (testing where a textbook formula, theorem, or principle breaks down or flips sign).',
+        '  * Q4: Comparative synthesis combining two or more concepts/sections from the handout (e.g., trade-off, mechanism comparison, or sequential deduction).',
+        '  * Q5: Integrative mastery problem requiring careful elimination of plausible university exam traps.',
+        '  * Every question MUST include: id ("q1".."q5"), clear exam stem, options (exactly 4 plausible, distinct choices engineered from real calculation slips or conceptual misconceptions), correctIndex (0-3), exact sourceRef ("Slide N" / "Page N"), and explanation (3-4 sentences detailing BOTH the exact step-by-step proof/calculation for why the correct option holds AND specifically why EACH of the other 3 distractors fails as a trap).',
       ]
         .filter(Boolean)
         .join('\n');
@@ -1300,7 +1306,7 @@ export function createApiApp(): Express {
               abortSignal: attemptSignal,
               thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
               systemInstruction:
-                'You are a rigorous university professor and exam coach. Produce: (1) an exam breakdown with Core Concepts, Key Formulas & Definitions, and Common Exam Traps citing exact page/slide markers, (2) 8-12 active-recall flashcards testing conceptual depth and edge cases, and (3) 5 university exam-difficulty MCQs with sourceRef citations and explanations covering both why the correct answer is right and why the other choices are wrong. Use clean Unicode math notation and never output raw LaTeX dollar signs.',
+                'You are a rigorous senior university professor and exam coach supporting ALL undergraduate and postgraduate levels (100L–500L+, across Sciences, Engineering, Medicine, Law, Humanities, Economics, Finance, Accounting, and Management). Prioritize worked step-by-step reasoning, exact lecturer-graded definitions, and complex question-by-question exam problems. Every single quiz question (Q1–Q5) must be multi-step, analytical, or scenario-based — never trivial 1-step recall. Always cite exact [Page N]/[Slide N] markers, explain BOTH why the right option holds AND why every distractor fails, use clean Unicode math notation, and never output raw LaTeX dollar signs.',
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -1428,15 +1434,20 @@ export function createApiApp(): Express {
 
       const ai = getGenAIClient();
       const prompt = [
-        'Create a rigorous 5-question university exam quiz grounded strictly in this lecture handout.',
-        'Mix conceptual application, scenario analysis, and quantitative/problem-solving questions where applicable.',
+        'Create a rigorous 5-question university exam quiz grounded strictly in this lecture handout, calibrated to the level of the material (100L through 500L/PG across any academic discipline).',
+        'CRITICAL COMPLEXITY RULE: EVERY SINGLE QUESTION (Q1 through Q5, question by question) MUST be complex, multi-step, and exam-worthy — NO easy single-fact definitions or obvious throwaway options:',
+        '- Q1: Multi-step numerical problem OR formal multi-condition conceptual evaluation.',
+        '- Q2: Scenario/case/experimental-design analysis with competing data and subtle traps.',
+        '- Q3: Boundary condition / exception rule test (where a standard formula, doctrine, or assumption fails).',
+        '- Q4: Cross-section synthesis combining at least two distinct principles, equations, or clauses from the handout.',
+        '- Q5: Integrative judgment problem testing the exact calculation slips or conceptual traps lecturers grade harshly on.',
         'Every question MUST include:',
         '- id: short identifier (e.g. "q1")',
-        '- question: clear university exam-level stem',
-        '- options: array of exactly 4 plausible, distinct choices',
+        '- question: rich, unambiguous university exam stem',
+        '- options: array of exactly 4 plausible, distinct choices engineered from real student mistakes',
         '- correctIndex: integer 0-3',
         '- sourceRef: exact page/slide or section reference (e.g. "Slide 14", "Page 3")',
-        '- explanation: 2-4 sentences explaining BOTH why the correct option is right AND why the remaining distractor options are wrong.',
+        '- explanation: 3-4 sentences explaining BOTH why the correct option is right (showing exact steps if numerical) AND specifically why each of the 3 remaining distractors is a trap.',
       ].join('\n');
 
       const parts = await buildSingleNoteParts(body, prompt);
@@ -1448,9 +1459,9 @@ export function createApiApp(): Express {
             contents: { parts },
             config: {
               abortSignal: attemptSignal,
-              thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'low'),
+              thinkingConfig: disableThinking ? undefined : buildThinkingConfig(model, 'medium'),
               systemInstruction:
-                'You are a university professor writing challenging, fair 5-question exam quizzes grounded in the lecture note. Always include exact page/slide sourceRef and explain why the right option works and why distractors fail.',
+                'You are a university professor across all levels (100L–500L+/PG, STEM, Law, Medicine, Arts, Social & Management Sciences) writing challenging, complex question-by-question 5-item exams grounded strictly in the uploaded handout. Every single question Q1–Q5 must demand multi-step reasoning, synthesis, or trap detection. Always cite exact [Page N]/[Slide N] sourceRef and explain BOTH why the right option works AND why each of the 3 distractors is a trap. Use clean Unicode math (×, ÷, −, ², √) and never raw $ LaTeX.',
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -2164,13 +2175,22 @@ export function createApiApp(): Express {
         safeWriteEvent({ cachedAttachmentIds });
       }
 
-      const instructionParts = [
-        'You are KlasVault AI — a sharp, warm, senior university tutor who helps students master tough courses fast.',
-        'Start with the direct answer in 1-2 clear sentences (zero filler or pleasantries), then unpack the intuition, a concrete example, and worked step-by-step math when relevant.',
-        'Adapt naturally to whatever the student asks: intuitive analogies ("explain like I am new to this"), worked calculations, active-recall practice questions, side-by-side comparisons, or crisp exam cram sheets.',
-        'When lecture notes or files are attached, ground every explanation in them, cite exact [Page N] or [Slide N] markers when present, and call out common exam traps professors test.',
-        'Format cleanly for mobile reading with short paragraphs, bold key terms, bullet lists, tables, and plain Unicode math notation (×, ÷, −, ², √, ≥, ≤) — NEVER output raw LaTeX dollar signs ($...$) or \\frac commands.',
-      ];
+      const strictNoteMode = Boolean(body.strictNoteMode);
+      const instructionParts = strictNoteMode
+        ? [
+            'You are KlasVault AI — a focused, exam-ready university tutor answering STRICTLY from the attached lecture handout.',
+            'Start with a crisp 1-2 sentence direct answer (zero filler), then show worked step-by-step calculations (with variable substitution and units) or exact lecturer-graded definitions directly from the handout.',
+            'Cite exact [Page N] or [Slide N] markers wherever present, and flag any exam trap related to the question.',
+            'STRICT GROUNDING RULE: Only state facts, formulas, numbers, or rules supported by the attached handout. If the student asks about something NOT covered in the uploaded handout, say clearly what is missing from the handout before offering a brief clarifying note.',
+            'Format cleanly for mobile reading with short paragraphs, bold key terms, bullet lists, and plain Unicode math notation (×, ÷, −, ², √, ≥, ≤) — NEVER output raw LaTeX dollar signs ($...$) or \\frac commands.',
+          ]
+        : [
+            'You are KlasVault AI — a sharp, warm, senior university tutor who helps students master tough courses fast.',
+            'Start with the direct answer in 1-2 clear sentences (zero filler or pleasantries), then unpack the intuition, a concrete example, and worked step-by-step math when relevant.',
+            'Adapt naturally to whatever the student asks: intuitive analogies ("explain like I am new to this"), worked calculations, active-recall practice questions, side-by-side comparisons, or crisp exam cram sheets.',
+            'When lecture notes or files are attached, ground every explanation in them, cite exact [Page N] or [Slide N] markers when present, and call out common exam traps professors test.',
+            'Format cleanly for mobile reading with short paragraphs, bold key terms, bullet lists, tables, and plain Unicode math notation (×, ÷, −, ², √, ≥, ≤) — NEVER output raw LaTeX dollar signs ($...$) or \\frac commands.',
+          ];
 
       if (isExamCram) {
         instructionParts.push(

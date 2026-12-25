@@ -1,12 +1,26 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>KlasVault — AI Study Vault, Course Notes, Quizzes &amp; Flashcards</title>
-    <meta name="theme-color" content="#0B1120" />
+    <title>KlasVault — Offline University Exam Vault &amp; AI Quiz Prep</title>
+    <meta name="theme-color" content="#F7F8FD" />
+    <script>
+      (function () {
+        try {
+          var saved =
+            localStorage.getItem('klasvault_theme') ||
+            localStorage.getItem('docvault_theme');
+          if (saved === 'dark') {
+            document.documentElement.classList.add('dark');
+            var tm = document.querySelector('meta[name="theme-color"]');
+            if (tm) tm.setAttribute('content', '#0B1120');
+          }
+        } catch (e) {}
+      })();
+    </script>
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="KlasVault" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -16,60 +30,112 @@
     <meta name="author" content="Bisola Balogun" />
     <meta
       name="keywords"
-      content="KlasVault, KlasVault study app, university course notes, AI flashcards, student study vault, McPherson University notes"
+      content="KlasVault, offline study app, WhatsApp lecture handout to quiz, university exam preparation 100L to 500L, PDF to flashcards, complex university MCQs, McPherson University"
     />
     <link rel="canonical" href="https://klasvault.vercel.app/" />
     <meta
       name="description"
-      content="Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault."
+      content="Turn WhatsApp PDF, DOCX, and PPTX handouts into exam breakdowns, flashcards, and complex quizzes offline for all 100L–500L+ students."
     />
     <meta
       property="og:title"
-      content="KlasVault — AI Study Vault, Course Notes, Quizzes &amp; Flashcards"
+      content="KlasVault — Offline University Exam Vault &amp; AI Quiz Prep"
     />
     <meta
       property="og:description"
-      content="Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault."
+      content="Turn WhatsApp PDF, DOCX, and PPTX handouts into exam breakdowns, flashcards, and complex quizzes offline for all 100L–500L+ students."
     />
     <meta property="og:url" content="https://klasvault.vercel.app/" />
     <meta property="og:site_name" content="KlasVault" />
     <meta property="og:type" content="website" />
-    <meta property="og:image" content="https://klasvault.vercel.app/pwa-512x512.png" />
-    <meta property="og:image:width" content="512" />
-    <meta property="og:image:height" content="512" />
+    <meta
+      property="og:image"
+      content="https://klasvault.vercel.app/src/assets/images/klasvault_hero_study_1797516598178.jpg"
+    />
     <meta
       property="og:image:alt"
-      content="KlasVault — AI Study Vault, Course Notes, Quizzes &amp; Flashcards"
+      content="KlasVault — Turn WhatsApp lecture handouts into cited exam breakdowns, flashcards, and complex quizzes offline"
     />
     <meta name="twitter:card" content="summary_large_image" />
     <meta
       name="twitter:title"
-      content="KlasVault — AI Study Vault, Course Notes, Quizzes &amp; Flashcards"
+      content="KlasVault — Offline University Exam Vault &amp; AI Quiz Prep"
     />
     <meta
       name="twitter:description"
-      content="Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault."
+      content="Turn WhatsApp PDF, DOCX, and PPTX handouts into exam breakdowns, flashcards, and complex quizzes offline for all 100L–500L+ students."
     />
-    <meta name="twitter:image" content="https://klasvault.vercel.app/pwa-512x512.png" />
+    <meta
+      name="twitter:image"
+      content="https://klasvault.vercel.app/src/assets/images/klasvault_hero_study_1797516598178.jpg"
+    />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "WebApplication",
-        "name": "KlasVault",
-        "alternateName": "KlasVault & Intense Building (IB)",
-        "url": "https://klasvault.vercel.app/",
-        "applicationCategory": "EducationalApplication",
-        "operatingSystem": "All",
-        "description": "Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault.",
-        "author": {
-          "@type": "Person",
-          "name": "Bisola Balogun"
-        },
-        "offers": {
-          "@type": "Offer",
-          "price": "0",
-          "priceCurrency": "USD"
-        }
+        "@graph": [
+          {
+            "@type": "WebApplication",
+            "name": "KlasVault",
+            "url": "https://klasvault.vercel.app/",
+            "applicationCategory": "EducationalApplication",
+            "operatingSystem": "All",
+            "description": "Turn WhatsApp PDF, DOCX, and PPTX handouts into exam breakdowns, flashcards, and complex quizzes offline for all 100L–500L+ students.",
+            "image": "https://klasvault.vercel.app/src/assets/images/klasvault_hero_study_1797516598178.jpg",
+            "featureList": [
+              "Direct WhatsApp-to-KlasVault handout share on Android PWA and batch WhatsApp Documents import",
+              "100% browser-side PDF, DOCX, and PPTX text extraction up to 20 MB",
+              "4-tab workspace: Exam Breakdown, Flashcards & Quiz, Grounded Ask AI, and Study Plan",
+              "Complex question-by-question university MCQs calibrated for all 100L–500L+ faculties",
+              "Offline-first IndexedDB storage for handouts, flashcards, quizzes, chats, and revision check-offs"
+            ],
+            "author": {
+              "@type": "Person",
+              "name": "Bisola Balogun"
+            },
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Can I transfer lecture handouts directly from WhatsApp into KlasVault?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Install KlasVault to add it to your Share menu (WhatsApp, Telegram, or Google Drive to KlasVault), or tap Transfer from WhatsApp & Apps to pick saved files at once with automatic course-code detection."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is KlasVault built for every university level and department?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. KlasVault adapts automatically to any uploaded course from 100-level foundations through 500-level and postgraduate modules across Sciences, Engineering, Law, Medicine, Arts, Finance, and Management."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How are the 5-question quizzes calibrated for university exams?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Every single question from Q1 to Q5 is built as a complex multi-step, scenario, boundary-trap, or synthesis exam problem, with explanations showing both why the right answer works and why each distractor fails."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I revise handouts, flashcards, quizzes, and study plans without mobile data?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. File extraction happens inside your phone browser without uploading 20 MB slides, and every breakdown, flashcard deck, quiz, chat history, and countdown plan stays cached offline in IndexedDB."
+                }
+              }
+            ]
+          }
+        ]
       }
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -79,55 +145,50 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-slate-50 text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 antialiased selection:bg-[#2563EB]/20 selection:text-blue-400">
+  <body class="bg-[#F7F8FD] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 antialiased selection:bg-[#2563EB]/15 selection:text-[#2563EB]">
     <div id="root">
-      <div style="min-height:100vh;background:#0B1120;color:#f1f5f9;font-family:'DM Sans',system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;">
-        <header style="border-bottom:1px solid #1e293b;background:#111827;padding:16px 24px;">
-          <div style="max-width:1280px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:24px;">
-            <strong style="font-family:'Plus Jakarta Sans',system-ui,sans-serif;font-size:18px;letter-spacing:-0.01em;color:#f8fafc;">KlasVault</strong>
-            <a href="#get-started" style="display:inline-block;padding:8px 14px;border-radius:8px;background:#2563EB;color:#ffffff;font-size:13px;font-weight:600;text-decoration:none;">Sign In / Get Started</a>
+      <div style="min-height:100vh;background:#F7F8FD;color:#0F172A;font-family:'DM Sans',system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;">
+        <header style="border-bottom:1px solid #E4E8F5;background:#FFFFFF;padding:16px 24px;">
+          <div style="max-width:1120px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:24px;">
+            <strong style="font-family:'Plus Jakarta Sans',system-ui,sans-serif;font-size:18px;letter-spacing:-0.01em;color:#0F172A;">KlasVault</strong>
+            <a href="#get-started" style="display:inline-block;padding:8px 18px;border-radius:9999px;background:#2563EB;color:#FFFFFF;font-size:13px;font-weight:600;text-decoration:none;">Start With a Handout</a>
           </div>
         </header>
-        <main id="get-started" style="flex:1;max-width:1040px;width:100%;margin:0 auto;padding:40px 24px;">
-          <section style="background:#111827;border:1px solid #1e293b;border-radius:12px;padding:36px 28px;text-align:center;">
-            <h1 style="margin:0 0 10px;font-family:'Plus Jakarta Sans',system-ui,sans-serif;font-size:32px;font-weight:700;letter-spacing:-0.02em;color:#f8fafc;">KlasVault</h1>
-            <p style="margin:0 auto 12px;max-width:640px;font-size:15px;font-weight:600;color:#60a5fa;">
-              AI-Powered Study Vault for University Course Handouts, Flashcards &amp; Practice Quizzes
+        <main id="get-started" style="flex:1;max-width:1120px;width:100%;margin:0 auto;padding:40px 24px;">
+          <section style="background:#FFFFFF;border:1px solid #E4E8F5;border-radius:24px;padding:36px 28px;">
+            <p style="margin:0 0 8px;font-size:12px;color:#2563EB;font-weight:600;">All University Levels (100L–500L+) · WhatsApp to Exam Prep · Works Offline</p>
+            <h1 style="margin:0 0 12px;font-family:'Plus Jakarta Sans',system-ui,sans-serif;font-size:36px;line-height:1.15;font-weight:700;letter-spacing:-0.02em;color:#0F172A;">Turn lecture handouts into exam mastery — even offline.</h1>
+            <p style="margin:0 0 24px;max-width:680px;font-size:15px;line-height:1.6;color:#475569;">
+              Built for university students from 100L to 500L+ across every department. Import PDF, DOCX, and PPTX handouts straight from WhatsApp or Drive, get cited breakdowns and question-by-question exam practice, and revise 100% offline.
             </p>
-            <p style="margin:0 auto 24px;max-width:640px;font-size:14px;line-height:1.6;color:#cbd5e1;">
-              Organize university course handouts (PDF, DOCX, PPTX), generate AI flashcards, 5-question practice quizzes, and study plans on KlasVault—built for fast exam revision both online and offline.
-            </p>
-            <div style="margin-bottom:28px;">
-              <span style="display:inline-block;padding:10px 20px;border-radius:8px;background:#2563EB;color:#ffffff;font-size:14px;font-weight:600;">Sign In / Get Started</span>
-            </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;text-align:left;border-top:1px solid #1e293b;padding-top:24px;">
-              <article style="background:#0B1120;border:1px solid #1e293b;border-radius:8px;padding:16px;">
-                <h2 style="margin:0 0 6px;font-size:14px;font-weight:600;color:#f8fafc;">PDF/DOCX/PPTX Handout Vault</h2>
-                <p style="margin:0;font-size:12px;line-height:1.5;color:#94a3b8;">Save PDFs, Word documents (.docx), PowerPoint lecture decks (.pptx), and whiteboard photos sorted neatly by course code.</p>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;border-top:1px solid #E4E8F5;padding-top:24px;">
+              <article style="background:#F7F8FD;border:1px solid #E4E8F5;border-radius:16px;padding:16px;">
+                <h2 style="margin:0 0 6px;font-size:14px;font-weight:600;color:#0F172A;">01. WhatsApp &amp; Drive Transfer</h2>
+                <p style="margin:0;font-size:12px;line-height:1.5;color:#475569;">Share handouts directly from WhatsApp or Drive and extract text locally in your browser without wasting campus data.</p>
               </article>
-              <article style="background:#0B1120;border:1px solid #1e293b;border-radius:8px;padding:16px;">
-                <h2 style="margin:0 0 6px;font-size:14px;font-weight:600;color:#f8fafc;">5-Q AI Quiz Generator</h2>
-                <p style="margin:0;font-size:12px;line-height:1.5;color:#94a3b8;">Turn lecture notes into exam-style 5-question practice quizzes and step-by-step Quant Lab calculations with instant feedback.</p>
+              <article style="background:#F7F8FD;border:1px solid #E4E8F5;border-radius:16px;padding:16px;">
+                <h2 style="margin:0 0 6px;font-size:14px;font-weight:600;color:#0F172A;">02. Complex Question-by-Question Quizzes</h2>
+                <p style="margin:0;font-size:12px;line-height:1.5;color:#475569;">Every item from Q1 to Q5 tests multi-step reasoning, scenarios, and traps across 100L–500L+ courses.</p>
               </article>
-              <article style="background:#0B1120;border:1px solid #1e293b;border-radius:8px;padding:16px;">
-                <h2 style="margin:0 0 6px;font-size:14px;font-weight:600;color:#f8fafc;">Smart Flashcards</h2>
-                <p style="margin:0;font-size:12px;line-height:1.5;color:#94a3b8;">Review spaced-repetition flashcards, ask AI questions grounded in your attached handouts, and run Exam Cram across course folders.</p>
+              <article style="background:#F7F8FD;border:1px solid #E4E8F5;border-radius:16px;padding:16px;">
+                <h2 style="margin:0 0 6px;font-size:14px;font-weight:600;color:#0F172A;">03. 4-Tab Offline Study Workspace</h2>
+                <p style="margin:0;font-size:12px;line-height:1.5;color:#475569;">Switch fast between Exam Breakdown, Flashcards &amp; Quiz, grounded Ask AI, and your Study Plan offline.</p>
               </article>
-              <article style="background:#0B1120;border:1px solid #1e293b;border-radius:8px;padding:16px;">
-                <h2 style="margin:0 0 6px;font-size:14px;font-weight:600;color:#f8fafc;">Offline-Ready Study Planner</h2>
-                <p style="margin:0;font-size:12px;line-height:1.5;color:#94a3b8;">Cache saved lecture files, flashcards, and quizzes on your phone for studying without mobile data, plus track deadlines and GPA.</p>
+              <article style="background:#F7F8FD;border:1px solid #E4E8F5;border-radius:16px;padding:16px;">
+                <h2 style="margin:0 0 6px;font-size:14px;font-weight:600;color:#0F172A;">04. Built for Every University Faculty</h2>
+                <p style="margin:0;font-size:12px;line-height:1.5;color:#475569;">Supports Sciences, Engineering, Law, Medicine, Arts, Finance, Accounting, and Management courses.</p>
               </article>
             </div>
           </section>
         </main>
-        <footer style="border-top:1px solid #1e293b;padding:16px 24px;text-align:center;font-size:12px;color:#94a3b8;">
-          KlasVault · McPherson University
+        <footer style="border-top:1px solid #E4E8F5;padding:16px 24px;text-align:center;font-size:12px;color:#64748B;">
+          KlasVault · Built by Bisola Balogun · McPherson University &amp; Beyond
         </footer>
       </div>
     </div>
     <noscript>
       <p style="text-align:center;padding:12px;font-family:system-ui,sans-serif;font-size:13px;color:#94a3b8;background:#111827;margin:0;">
-        Enable JavaScript to sign in, upload lecture handouts, practice quizzes, and chat with the AI tutor.
+        Enable JavaScript to sign in, upload lecture handouts, practice quizzes, and chat with KlasVault AI.
       </p>
     </noscript>
     <script>

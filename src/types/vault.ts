@@ -26,6 +26,16 @@ export type ContentVisibility = 'private' | 'study_group';
 export type TodoTimeSlot = 'morning' | 'afternoon' | 'evening' | 'anytime';
 export type TodoPriority = 'high' | 'medium' | 'low';
 
+export type ResourceOrigin = 'student_private' | 'verified_lecture' | 'approved_past_question';
+
+export interface AcademicHierarchy {
+  universityName?: string;
+  faculty?: string;
+  department?: string;
+  level?: string;
+  semester?: string;
+}
+
 export interface CourseFolder {
   id: string;
   ownerId: string;
@@ -34,6 +44,7 @@ export interface CourseFolder {
   code: string;
   name: string;
   color: string;
+  hierarchy?: AcademicHierarchy;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -58,6 +69,8 @@ export interface LectureNote {
   storagePath?: string;
   fileChunkCount?: number;
   slideCount?: number;
+  resourceOrigin?: ResourceOrigin;
+  hierarchy?: AcademicHierarchy;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -205,6 +218,16 @@ export interface QuizResponse {
 export interface StudyPackFlashcard {
   front: string;
   back: string;
+}
+
+export interface StudyPackPlanTask {
+  title: string;
+  notes?: string;
+  scheduledDate: string;
+  timeSlot: TodoTimeSlot;
+  durationMinutes: number;
+  priority: TodoPriority;
+  completed?: boolean;
 }
 
 export interface StudyPackResponse {

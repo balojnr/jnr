@@ -5,6 +5,8 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
+export type InstallPlatformHint = 'ios_safari' | 'android_chrome' | 'in_app_browser' | 'desktop';
+
 function checkIsStandalone(): boolean {
   if (typeof window === 'undefined') return false;
   const nav = window.navigator as Navigator & { standalone?: boolean };
@@ -16,20 +18,26 @@ function checkIsStandalone(): boolean {
   );
 }
 
-function checkIsIosSafari(): boolean {
-  if (typeof navigator === 'undefined') return false;
+function detectInstallPlatform(): InstallPlatformHint {
+  if (typeof navigator === 'undefined') return 'desktop';
   const ua = navigator.userAgent;
-  return (
-    /iPad|iPhone|iPod/.test(ua) &&
-    !/CriOS|FxiOS|EdgiOS/.test(ua) &&
-    /Safari/.test(ua)
-  );
+  if (/WhatsApp|FBAN|FBAV|Instagram|Line\/|Twitter|Snapchat/i.test(ua)) {
+    return 'in_app_browser';
+  }
+  if (/iPad|iPhone|iPod/.test(ua)) {
+    return 'ios_safari';
+  }
+  if (/Android/i.test(ua)) {
+    return 'android_chrome';
+  }
+  return 'desktop';
 }
 
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState<boolean>(checkIsStandalone);
-  const [isIos] = useState<boolean>(checkIsIosSafari);
+  const [platform] = useState<InstallPlatformHint>(detectInstallPlatform);
+  const isIos = platform === 'ios_safari';
 
   useEffect(() => {
     const media =
@@ -72,10 +80,11 @@ export function usePWAInstall() {
   }, [deferredPrompt]);
 
   return {
-    isInstallable: !isInstalled && (Boolean(deferredPrompt) || isIos),
+    isInstallable: !isInstalled,
     isNativePromptReady: Boolean(deferredPrompt),
     isInstalled,
     isIos,
+    platform,
     promptInstall,
   };
 }

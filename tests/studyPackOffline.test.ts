@@ -9,9 +9,12 @@ import {
   deleteOfflineFile,
   getCachedQuiz,
   getCachedStudyPack,
+  getNoteChatHistory,
   hydrateOfflineStudyPacks,
   listCachedStudyPackNoteIds,
   saveCachedStudyPack,
+  saveNoteChatHistory,
+  updateCachedStudyPackPlan,
 } from '../src/lib/offlineFiles.ts';
 
 test('composeNoteContentWithBreakdown and splitNoteBreakdownAndText round-trip cleanly', () => {
@@ -37,7 +40,7 @@ test('composeNoteContentWithBreakdown respects VAULT_LIMITS.CONTENT_TEXT_MAX', (
   assert.ok(parsed.handoutText.length > 0);
 });
 
-test('saveCachedStudyPack stores breakdown, flashcards, quiz, and cleans up per user on delete', async () => {
+test('saveCachedStudyPack stores breakdown, flashcards, quiz, studyPlan, note chat history, and cleans up on delete', async () => {
   const uidA = 'student_alpha';
   const uidB = 'student_beta';
   const noteId = 'note_pack_1';
@@ -65,12 +68,35 @@ test('saveCachedStudyPack stores breakdown, flashcards, quiz, and cleans up per 
     },
   });
 
+  updateCachedStudyPackPlan(uidA, noteId, [
+    {
+      title: 'Revise Stack operations',
+      scheduledDate: '2026-12-17',
+      timeSlot: 'evening',
+      durationMinutes: 30,
+      priority: 'high',
+      completed: true,
+    },
+  ]);
+
+  saveNoteChatHistory(uidA, noteId, [
+    {
+      id: 'm1',
+      role: 'user',
+      text: 'Explain LIFO from Slide 4',
+      createdAtMs: 1000,
+    },
+  ]);
+
   const loadedA = getCachedStudyPack(uidA, noteId);
   assert.ok(loadedA);
   assert.equal(loadedA.title, 'Data Structures Week 1');
   assert.equal(loadedA.flashcards.length, 1);
   assert.equal(loadedA.quiz.questions.length, 1);
   assert.equal(loadedA.quiz.questions[0].sourceRef, 'Slide 4');
+  assert.equal(loadedA.studyPlan?.length, 1);
+  assert.equal(loadedA.studyPlan?.[0].completed, true);
+  assert.equal(getNoteChatHistory(uidA, noteId).length, 1);
 
   assert.deepEqual(listCachedStudyPackNoteIds(uidA), [noteId]);
   assert.deepEqual(listCachedStudyPackNoteIds(uidB), []);
@@ -88,5 +114,7 @@ test('saveCachedStudyPack stores breakdown, flashcards, quiz, and cleans up per 
   await deleteOfflineFile(uidA, noteId);
   assert.equal(getCachedStudyPack(uidA, noteId), null);
   assert.equal(getCachedQuiz(uidA, noteId), null);
+  assert.deepEqual(getNoteChatHistory(uidA, noteId), []);
   assert.deepEqual(listCachedStudyPackNoteIds(uidA), []);
 });
+

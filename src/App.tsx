@@ -2,11 +2,12 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
+  AlertTriangle,
   BookOpen,
   Calculator,
   Calendar,
-  CheckCircle2,
-  CloudOff,
+  ChevronDown,
+  Download,
   GraduationCap,
   Layers,
   LogOut,
@@ -36,6 +37,7 @@ import {
   deleteFileBlob,
   enqueuePendingSubmission,
   getFileBlob,
+  listPendingSubmissions,
   loadUserScopedLibrary,
   purgeLegacyGlobalStorage,
   saveFileBlob,
@@ -48,6 +50,12 @@ import {
   saveUserTodos,
   updatePendingSubmissionError,
 } from './lib/localStore';
+import {
+  loadDataSaverSettings,
+  saveDataSaverSettings,
+  useNetworkSnapshot,
+  type DataSaverSettings,
+} from './lib/connectivity';
 import { processFileForUpload } from './lib/fileProcessor';
 import { capCleanTextForAiPayload } from './lib/textNormalization';
 import {
@@ -63,6 +71,11 @@ import {
   saveCachedStudyPack,
   subscribeOfflineCacheChanges,
 } from './lib/offlineFiles';
+import { SAMPLE_FINANCE_HANDOUT, buildSampleStudyPlanTasks } from './lib/sampleHandout';
+import {
+  consumePendingWhatsAppShareFiles,
+  inferCourseCodeFromFilename,
+} from './lib/whatsappImport';
 import {
   createCloudAssessment,
   createCloudCourse,
@@ -122,6 +135,8 @@ import {
   type LibraryFilter,
 } from './components/LibraryView';
 import type { QuizCompletionMeta, QuizSubmissionStatus } from './components/PracticeModal';
+import type { OfflineModalTab } from './components/OfflineSemesterModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { ToastContainer, type ToastItem } from './components/ToastContainer';
 
 const DocumentReaderModal = lazy(() =>
@@ -144,6 +159,12 @@ const CourseGradebookModal = lazy(() =>
 );
 const CalculatorDrawer = lazy(() =>
   import('./components/CalculatorDrawer').then((m) => ({ default: m.CalculatorDrawer }))
+);
+const OfflineSemesterModal = lazy(() =>
+  import('./components/OfflineSemesterModal').then((m) => ({ default: m.OfflineSemesterModal }))
+);
+const LandingPage = lazy(() =>
+  import('./components/LandingPage').then((m) => ({ default: m.LandingPage }))
 );
 
 function generateId(prefix: string): string {
@@ -194,11 +215,30 @@ function noteToChatAttachment(note: LectureNote): ChatAttachment {
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = safeStorageGet('klasvault_theme') || safeStorageGet('docvault_theme');
-    return saved ? saved === 'dark' : true;
+    return saved ? saved === 'dark' : false;
   });
 
-  const [activeWorkspaceView, setActiveWorkspaceView] = useState<'library' | 'chat' | 'planner'>(
-    'library'
+  const [activeWorkspaceView, setActiveWorkspaceView] = useState<
+    'overview' | 'library' | 'chat' | 'planner'
+  >(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const viewParam = params.get('view');
+      if (viewParam === 'overview' || window.location.hash === '#overview') return 'overview';
+      if (viewParam === 'chat') return 'chat';
+      if (viewParam === 'planner') return 'planner';
+      if (viewParam === 'library') return 'library';
+      const hasDemo = Boolean(safeStorageGet('klasvault_demo_session_id')?.startsWith('demo_user_'));
+      if (hasDemo) return 'library';
+      const guestLib = loadUserScopedLibrary('guest');
+      if (guestLib.notes.length > 0) return 'library';
+    }
+    return 'overview';
+  });
+  const explicitOverviewRef = useRef<boolean>(
+    typeof window !== 'undefined' &&
+      (new URLSearchParams(window.location.search).get('view') === 'overview' ||
+        window.location.hash === '#overview')
   );
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>('all');
 
@@ -268,6 +308,7 @@ export default function App() {
   const [processingProgress, setProcessingProgress] =
     useState<DropProcessingProgress | null>(null);
   const [dropError, setDropError] = useState<string | null>(null);
+  const processingLockRef = useRef(false);
 
   // Focused Modals & Tools
   const [readerState, setReaderState] = useState<{
@@ -285,17 +326,29 @@ export default function App() {
   }>({ open: false });
   const [calculatorOpen, setCalculatorOpen] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const toolsMenuRef = useRef<HTMLDivElement | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const [feedbackModalState, setFeedbackModalState] = useState<{
     open: boolean;
     initialTab: 'feedback' | 'contact';
   }>({ open: false, initialTab: 'feedback' });
+  const [offlineModalState, setOfflineModalState] = useState<{
+    open: boolean;
+    initialTab: OfflineModalTab;
+  }>({ open: false, initialTab: 'semester' });
   const [guestPendingNotesCount, setGuestPendingNotesCount] = useState(0);
   const [importingGuest, setImportingGuest] = useState(false);
 
-  // Network & Offline Cache state
-  const [isOnline, setIsOnline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine : true
+  // 3-State Network, Data Saver & Offline Cache state
+  const network = useNetworkSnapshot();
+  const isOnline = network.isOnline;
+  const [dataSaver, setDataSaver] = useState<DataSaverSettings>(() =>
+    loadDataSaverSettings('guest')
   );
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [syncingNow, setSyncingNow] = useState(false);
   const [offlineNoteIds, setOfflineNoteIds] = useState<Set<string>>(() => new Set());
   const [cachedQuizNoteIds, setCachedQuizNoteIds] = useState<Set<string>>(() => new Set());
 
@@ -338,10 +391,64 @@ export default function App() {
     return [...merged].sort((a, b) => b.createdAtMs - a.createdAtMs);
   }, [isCloudConnected, cloudAssessments, localAssessments]);
 
+  const quizResults = useMemo(() => {
+    const merged = isCloudConnected
+      ? mergeById(cloudQuizAttempts, localQuizResults)
+      : localQuizResults;
+    return [...merged].sort((a, b) => b.completedAtMs - a.completedAtMs);
+  }, [isCloudConnected, cloudQuizAttempts, localQuizResults]);
+
   useEffect(() => {
     purgeLegacyGlobalStorage();
     void completeGoogleRedirectSignIn();
   }, []);
+
+  useEffect(() => {
+    if (!explicitOverviewRef.current && activeWorkspaceView === 'overview' && (notes.length > 0 || isCloudConnected)) {
+      setActiveWorkspaceView('library');
+    }
+  }, [activeWorkspaceView, notes.length, isCloudConnected]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const seoByView: Record<
+      'overview' | 'library' | 'chat' | 'planner',
+      { title: string; description: string }
+    > = {
+      overview: {
+        title: 'KlasVault — Offline University Exam Vault & AI Quiz Prep',
+        description:
+          'Turn WhatsApp PDF, DOCX, and PPTX handouts into exam breakdowns, flashcards, and complex quizzes offline for all 100L–500L+ students.',
+      },
+      library: {
+        title: 'Handout Vault — WhatsApp & Offline Study Pack | KlasVault',
+        description:
+          'Import lecture handouts from WhatsApp or files in your browser to generate cited exam breakdowns, flashcards, and complex 5-question quizzes offline.',
+      },
+      chat: {
+        title: 'Ask AI Study Tutor — KlasVault',
+        description:
+          'Ask exam questions grounded in your attached lecture slides across any 100L–500L+ course with exact page citations and step-by-step explanations.',
+      },
+      planner: {
+        title: 'Exam Study Planner — KlasVault',
+        description:
+          'Build an offline-ready exam revision countdown schedule, check off daily study blocks, and export targets straight to your calendar.',
+      },
+    };
+    const meta = seoByView[activeWorkspaceView];
+    document.title = meta.title;
+
+    const setMetaTag = (attr: 'name' | 'property', key: string, content: string) => {
+      const el = document.querySelector(`meta[${attr}="${key}"]`);
+      if (el) el.setAttribute('content', content);
+    };
+    setMetaTag('name', 'description', meta.description);
+    setMetaTag('property', 'og:title', meta.title);
+    setMetaTag('property', 'og:description', meta.description);
+    setMetaTag('name', 'twitter:title', meta.title);
+    setMetaTag('name', 'twitter:description', meta.description);
+  }, [activeWorkspaceView]);
 
   useEffect(() => {
     return subscribeFirestoreSetupNotice((notice) => {
@@ -350,16 +457,27 @@ export default function App() {
     });
   }, []);
 
-  useEffect(() => {
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
+  const refreshPendingSyncCount = useCallback(async (targetUid: string) => {
+    try {
+      const pending = await listPendingSubmissions(targetUid);
+      setPendingSyncCount(pending.length);
+    } catch {
+      setPendingSyncCount(0);
+    }
   }, []);
+
+  useEffect(() => {
+    setDataSaver(loadDataSaverSettings(activeUserId));
+    void refreshPendingSyncCount(activeUserId);
+  }, [activeUserId, refreshPendingSyncCount]);
+
+  const handleUpdateDataSaver = useCallback(
+    (next: DataSaverSettings) => {
+      setDataSaver(next);
+      saveDataSaverSettings(activeUserId, next);
+    },
+    [activeUserId]
+  );
 
   const refreshOfflineCacheState = useCallback(async (targetUid: string) => {
     const readyIds = new Set<string>(listCachedStudyPackNoteIds(targetUid));
@@ -403,14 +521,42 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
     if (darkMode) {
       root.classList.add('dark');
       safeStorageSet('klasvault_theme', 'dark');
+      if (themeMeta) themeMeta.setAttribute('content', '#0B1120');
     } else {
       root.classList.remove('dark');
       safeStorageSet('klasvault_theme', 'light');
+      if (themeMeta) themeMeta.setAttribute('content', '#F7F8FD');
     }
   }, [darkMode]);
+
+  useEffect(() => {
+    if (!toolsMenuOpen && !accountMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (toolsMenuOpen && toolsMenuRef.current && target && !toolsMenuRef.current.contains(target)) {
+        setToolsMenuOpen(false);
+      }
+      if (accountMenuOpen && accountMenuRef.current && target && !accountMenuRef.current.contains(target)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setToolsMenuOpen(false);
+        setAccountMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [toolsMenuOpen, accountMenuOpen]);
 
   useEffect(() => {
     if (loadedForUidRef.current !== activeUserId) return;
@@ -474,6 +620,8 @@ export default function App() {
     setGradebookState({ open: false });
     setCalculatorOpen(false);
     setMobileToolsOpen(false);
+    setOfflineModalState({ open: false, initialTab: 'semester' });
+    setPendingSyncCount(0);
     setLibraryFilter('all');
     setGuestPendingNotesCount(0);
     setAuthError(null);
@@ -914,9 +1062,75 @@ export default function App() {
     };
   }, [authReady, user]);
 
-  // Flush queued offline quiz submissions automatically on reconnect
+  const handleManualSyncNow = useCallback(async () => {
+    if (syncingNow) return;
+    if (!isOnline) {
+      pushToast('Connect to the internet first to sync pending offline items.', 'info');
+      return;
+    }
+    setSyncingNow(true);
+    try {
+      const cloudReady = Boolean(isCloudConnected && user);
+      const { syncedCount } = await flushPendingSubmissions(
+        activeUserId,
+        cloudReady,
+        (syncedRecord) => {
+          setLocalQuizResults((prev) => [
+            syncedRecord,
+            ...prev.filter((r) => r.id !== syncedRecord.id),
+          ]);
+        }
+      );
+      await refreshPendingSyncCount(activeUserId);
+      await refreshOfflineCacheState(activeUserId);
+      if (syncedCount > 0) {
+        pushToast(
+          `Synced ${syncedCount} offline quiz ${syncedCount === 1 ? 'attempt' : 'attempts'}.`,
+          'success'
+        );
+      } else {
+        pushToast('All offline study records are up to date.', 'success');
+      }
+    } catch {
+      pushToast('Sync paused — will retry when your connection stabilizes.', 'info');
+    } finally {
+      setSyncingNow(false);
+    }
+  }, [
+    syncingNow,
+    isOnline,
+    isCloudConnected,
+    user,
+    activeUserId,
+    refreshPendingSyncCount,
+    refreshOfflineCacheState,
+    pushToast,
+  ]);
+
+  const handleNoteContentHydrated = useCallback(
+    (note: LectureNote, nextContentText: string) => {
+      const now = Date.now();
+      setLocalNotes((prev) =>
+        prev.map((n) =>
+          n.id === note.id ? { ...n, contentText: nextContentText, updatedAtMs: now } : n
+        )
+      );
+      if (isCloudConnected && user && isOnline) {
+        void updateCloudNote(user.uid, note.id, {
+          courseCode: note.courseCode,
+          title: note.title,
+          contentText: nextContentText,
+          personalNotes: note.personalNotes || '',
+          topics: note.topics || [],
+        }).catch(() => {});
+      }
+    },
+    [isCloudConnected, user, isOnline]
+  );
+
+  // Flush queued offline quiz submissions automatically on reconnect (respecting Data Saver settings)
   useEffect(() => {
-    if (!authReady || !isOnline) return;
+    if (!authReady || !isOnline || !dataSaver.autoSyncOnReconnect) return;
     if (isCloudConnected && (!user || profileReadyUid !== user.uid)) return;
 
     const ownerId = activeUserId;
@@ -927,6 +1141,7 @@ export default function App() {
         ...prev.filter((r) => r.id !== syncedRecord.id),
       ]);
     }).then(({ syncedCount }) => {
+      void refreshPendingSyncCount(ownerId);
       if (syncedCount > 0) {
         pushToast(
           `Synced ${syncedCount} offline quiz ${syncedCount === 1 ? 'attempt' : 'attempts'}.`,
@@ -937,11 +1152,13 @@ export default function App() {
   }, [
     authReady,
     isOnline,
+    dataSaver.autoSyncOnReconnect,
     isCloudConnected,
     user,
     profileReadyUid,
     activeUserId,
     pushToast,
+    refreshPendingSyncCount,
     cloudQuizAttempts.length,
   ]);
 
@@ -1113,14 +1330,22 @@ export default function App() {
     [activeUserId, isCloudConnected, user]
   );
 
-  const handleDropHandout = useCallback(
-    async (file: File, rawCourseCode: string) => {
-      if (processingProgress) return;
+  const processSingleHandout = useCallback(
+    async (
+      file: File,
+      rawCourseCode: string,
+      openReaderAfter: boolean
+    ): Promise<LectureNote | null> => {
       setDropError(null);
       setProcessingProgress({ stage: 1, fileName: file.name });
 
       const controller = new AbortController();
-      const cleanCode = normalizeCourseCode(rawCourseCode || 'GENERAL');
+      const trimmedRawCode = rawCourseCode.trim();
+      const resolvedRawCode =
+        trimmedRawCode && trimmedRawCode.toUpperCase() !== 'GENERAL'
+          ? trimmedRawCode
+          : inferCourseCodeFromFilename(file.name);
+      const cleanCode = normalizeCourseCode(resolvedRawCode || 'GENERAL');
       const noteId = generateId('note');
       let stage3Timer: number | null = null;
 
@@ -1227,7 +1452,10 @@ export default function App() {
         }
 
         setProcessingProgress(null);
-        setReaderState({ note: savedNote, initialTab: 'breakdown' });
+        if (openReaderAfter) {
+          setReaderState({ note: savedNote, initialTab: 'breakdown' });
+        }
+        return savedNote;
       } catch (err) {
         if (stage3Timer !== null) window.clearTimeout(stage3Timer);
         setProcessingProgress(null);
@@ -1235,16 +1463,49 @@ export default function App() {
           formatExactError(err) || 'Could not process this handout. Please try again.';
         setDropError(msg);
         pushToast(msg, 'error');
+        return null;
       }
     },
     [
-      processingProgress,
       handlePublishNote,
       activeUserId,
       handleCreateFlashcard,
       refreshOfflineCacheState,
       pushToast,
     ]
+  );
+
+  const handleDropHandout = useCallback(
+    async (file: File, rawCourseCode: string) => {
+      if (processingLockRef.current) return;
+      processingLockRef.current = true;
+      try {
+        await processSingleHandout(file, rawCourseCode, true);
+      } finally {
+        processingLockRef.current = false;
+      }
+    },
+    [processSingleHandout]
+  );
+
+  const handleImportHandouts = useCallback(
+    async (files: File[], rawCourseCode: string) => {
+      if (processingLockRef.current || files.length === 0) return;
+      processingLockRef.current = true;
+      try {
+        let lastSaved: LectureNote | null = null;
+        for (const file of files) {
+          const saved = await processSingleHandout(file, rawCourseCode, false);
+          if (saved) lastSaved = saved;
+        }
+        if (lastSaved) {
+          setReaderState({ note: lastSaved, initialTab: 'breakdown' });
+        }
+      } finally {
+        processingLockRef.current = false;
+      }
+    },
+    [processSingleHandout]
   );
 
   const handleUpdateNote = async (
@@ -1402,6 +1663,7 @@ export default function App() {
             : synced.total > 0 && synced.score / synced.total >= 0.6;
         applyNoteMasteryLocal(synced.score, synced.total, finalPassed);
         setLocalQuizResults((prev) => [synced, ...prev.filter((r) => r.id !== attemptId)]);
+        void refreshPendingSyncCount(activeUserId);
         return {
           syncStatus: 'synced',
           verified: Boolean(synced.verified),
@@ -1411,6 +1673,7 @@ export default function App() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Network error';
         await updatePendingSubmissionError(activeUserId, attemptId, msg);
+        void refreshPendingSyncCount(activeUserId);
         return {
           syncStatus: 'pending',
           verified: false,
@@ -1419,7 +1682,7 @@ export default function App() {
         };
       }
     },
-    [activeUserId, isCloudConnected, user]
+    [activeUserId, isCloudConnected, user, refreshPendingSyncCount]
   );
 
   const handleReviewFlashcard = useCallback(
@@ -1563,6 +1826,146 @@ export default function App() {
     },
     [activeUserId, isCloudConnected, user]
   );
+
+  const handleLoadSampleHandout = useCallback(async () => {
+    const existingSample = notes.find(
+      (n) =>
+        n.title === SAMPLE_FINANCE_HANDOUT.title ||
+        n.fileName === SAMPLE_FINANCE_HANDOUT.fileName
+    );
+    if (existingSample) {
+      explicitOverviewRef.current = false;
+      setActiveWorkspaceView('library');
+      setReaderState({ note: existingSample, initialTab: 'breakdown' });
+      pushToast('Opened your saved FIN 301 sample handout.', 'info');
+      return;
+    }
+    if (processingLockRef.current) return;
+    processingLockRef.current = true;
+    try {
+      const sampleFile = new File(
+        [SAMPLE_FINANCE_HANDOUT.handoutText],
+        SAMPLE_FINANCE_HANDOUT.fileName,
+        { type: 'text/plain' }
+      );
+      const composed = composeNoteContentWithBreakdown(
+        SAMPLE_FINANCE_HANDOUT.examBreakdown,
+        SAMPLE_FINANCE_HANDOUT.handoutText
+      );
+      const savedNote = await handlePublishNote({
+        file: sampleFile,
+        courseCode: SAMPLE_FINANCE_HANDOUT.courseCode,
+        title: SAMPLE_FINANCE_HANDOUT.title,
+        topics: SAMPLE_FINANCE_HANDOUT.topics,
+        contentText: composed,
+        slideCount: SAMPLE_FINANCE_HANDOUT.slideCount,
+      });
+
+      const planTasks = buildSampleStudyPlanTasks();
+      saveCachedStudyPack(activeUserId, savedNote.id, {
+        title: savedNote.title,
+        courseCode: SAMPLE_FINANCE_HANDOUT.courseCode,
+        examBreakdown: SAMPLE_FINANCE_HANDOUT.examBreakdown,
+        topics: SAMPLE_FINANCE_HANDOUT.topics,
+        flashcards: SAMPLE_FINANCE_HANDOUT.flashcards,
+        quiz: SAMPLE_FINANCE_HANDOUT.quiz,
+        studyPlan: planTasks,
+      });
+
+      await Promise.all(
+        SAMPLE_FINANCE_HANDOUT.flashcards.map((fc) =>
+          handleCreateFlashcard({
+            courseCode: SAMPLE_FINANCE_HANDOUT.courseCode,
+            noteId: savedNote.id,
+            noteTitle: savedNote.title,
+            front: fc.front,
+            back: fc.back,
+          }).catch(() => {})
+        )
+      );
+
+      await handleAddMultipleTodos(
+        planTasks.map((t) => ({
+          title: t.title,
+          notes: t.notes,
+          courseCode: SAMPLE_FINANCE_HANDOUT.courseCode,
+          noteId: savedNote.id,
+          noteTitle: savedNote.title,
+          scheduledDate: t.scheduledDate,
+          timeSlot: t.timeSlot,
+          durationMinutes: t.durationMinutes,
+          priority: t.priority,
+        }))
+      ).catch(() => {});
+
+      await refreshOfflineCacheState(activeUserId);
+      explicitOverviewRef.current = false;
+      setActiveWorkspaceView('library');
+      setReaderState({ note: savedNote, initialTab: 'breakdown' });
+      pushToast('FIN 301 Sample Handout loaded & saved offline.', 'success');
+    } catch (err) {
+      pushToast(
+        formatExactError(err) || 'Could not load the sample handout right now.',
+        'error'
+      );
+    } finally {
+      processingLockRef.current = false;
+    }
+  }, [
+    notes,
+    handlePublishNote,
+    activeUserId,
+    handleCreateFlashcard,
+    handleAddMultipleTodos,
+    refreshOfflineCacheState,
+    pushToast,
+  ]);
+
+  useEffect(() => {
+    if (!authReady || typeof window === 'undefined') return;
+    let cancelled = false;
+
+    const checkIncomingWhatsAppShare = async () => {
+      if (cancelled || processingLockRef.current) return;
+      const batch = await consumePendingWhatsAppShareFiles();
+      if (!batch || batch.files.length === 0 || cancelled) {
+        if (window.location.search.includes('whatsapp-share')) {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('whatsapp-share');
+          window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+        }
+        return;
+      }
+
+      if (window.location.search.includes('whatsapp-share')) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('whatsapp-share');
+        window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+      }
+
+      explicitOverviewRef.current = false;
+      setActiveWorkspaceView('library');
+      pushToast(
+        `Importing ${batch.files.length} ${batch.files.length === 1 ? 'handout' : 'handouts'} from WhatsApp...`,
+        'info'
+      );
+      await handleImportHandouts(batch.files, batch.inferredCourseCode);
+    };
+
+    void checkIncomingWhatsAppShare();
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkIncomingWhatsAppShare();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [authReady, handleImportHandouts, pushToast]);
 
   const handleToggleTodo = useCallback(
     async (todo: StudyTodoItem) => {
@@ -1996,6 +2399,7 @@ export default function App() {
           saveCachedQuantLab(user.uid, migratedId, guestQuant);
         }
         await createCloudNote(migratedNote, user.uid);
+        await incrementUserUploadCount(user.uid);
         if (stored?.blob) {
           void uploadCloudNoteFile(user.uid, migratedNote, stored.blob).catch(() => {});
         }
@@ -2071,6 +2475,7 @@ export default function App() {
     setLocalFlashcards(scoped.flashcards);
     setLocalTodos(scoped.todos);
     setLocalAssessments(scoped.assessments);
+    setActiveWorkspaceView('library');
     pushToast('Demo session active — saved locally on this device.', 'info');
   }, [resetWorkspaceState, pushToast]);
 
@@ -2117,37 +2522,48 @@ export default function App() {
         .join('')
     : '';
 
-  const showOfflineReadyIndicator = !isOnline || offlineNoteIds.size > 0;
-
   return (
-    <div className="min-h-screen overflow-x-hidden bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Focused Single-Row Top Header */}
-      <header className="sticky top-0 z-40 h-14 sm:h-16 bg-white dark:bg-[#111827] border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6">
-        <div className="max-w-5xl mx-auto h-full flex items-center justify-between gap-3">
-          {/* Brand + Subtle Inline Offline Indicator */}
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 font-[family-name:var(--font-display)] whitespace-nowrap">
-              KlasVault
-            </span>
-            {showOfflineReadyIndicator && (
-              <span
-                title={
-                  isOnline
-                    ? 'Processed handouts, flashcards, and quizzes are cached offline on this device'
-                    : 'Offline mode active — cached study packs work without internet'
-                }
-                className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Saved Offline</span>
-              </span>
-            )}
-          </div>
+    <div className="min-h-screen overflow-x-hidden bg-[#F7F8FD] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col">
+      {/* Minimal 3-Zone Top Navigation Bar */}
+      <header className="sticky top-0 z-40 h-16 bg-white/90 dark:bg-[#111827]/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/90 px-4 sm:px-6">
+        <div className="max-w-5xl mx-auto h-full flex items-center justify-between gap-8">
+          {/* Zone 1: Single Clean Brand Wordmark */}
+          <button
+            type="button"
+            onClick={() => {
+              explicitOverviewRef.current = true;
+              setActiveWorkspaceView('overview');
+              setReaderState(null);
+              setFlashcardsModalState({ open: false });
+              setToolsMenuOpen(false);
+              setAccountMenuOpen(false);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            aria-label="Open KlasVault overview landing page"
+            className="kv-pressable min-h-[44px] inline-flex items-center gap-2 text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 hover:text-[#2563EB] dark:hover:text-blue-400 font-[family-name:var(--font-display)] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 28 28"
+              className="w-7 h-7 shrink-0"
+              fill="none"
+            >
+              <rect width="28" height="28" rx="8" fill="#2563EB" />
+              <path
+                d="M9 8.5v11M9 14l5.5-5.5M12 12.5L18.5 19.5"
+                stroke="#FFFFFF"
+                strokeWidth="2.3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span>KlasVault</span>
+          </button>
 
-          {/* Desktop Navigation (Handouts, Ask AI, Study Plan, Flashcards, Gradebook, Calculator, Feedback) */}
+          {/* Zone 2: Clean 4-Item Text Navigation (Desktop) */}
           <nav
             aria-label="Primary navigation"
-            className="hidden md:flex items-center h-full gap-3 lg:gap-4"
+            className="hidden md:flex items-center gap-7"
           >
             <button
               type="button"
@@ -2155,15 +2571,15 @@ export default function App() {
                 setActiveWorkspaceView('library');
                 setReaderState(null);
                 setFlashcardsModalState({ open: false });
+                setToolsMenuOpen(false);
               }}
-              className={`min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`min-h-[44px] inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeWorkspaceView === 'library'
                   ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              <BookOpen className="w-4 h-4 shrink-0" />
-              <span>Handouts</span>
+              Handouts
             </button>
 
             <button
@@ -2172,15 +2588,15 @@ export default function App() {
                 setActiveWorkspaceView('chat');
                 setReaderState(null);
                 setFlashcardsModalState({ open: false });
+                setToolsMenuOpen(false);
               }}
-              className={`min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`min-h-[44px] inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeWorkspaceView === 'chat'
                   ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              <MessageSquareText className="w-4 h-4 shrink-0" />
-              <span>Ask AI</span>
+              Ask AI
             </button>
 
             <button
@@ -2189,107 +2605,237 @@ export default function App() {
                 setActiveWorkspaceView('planner');
                 setReaderState(null);
                 setFlashcardsModalState({ open: false });
+                setToolsMenuOpen(false);
               }}
-              className={`min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`min-h-[44px] inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeWorkspaceView === 'planner'
                   ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              <Calendar className="w-4 h-4 shrink-0" />
-              <span>Study Plan</span>
+              Study Plan
             </button>
 
-            <button
-              type="button"
-              onClick={() => setFlashcardsModalState({ open: true })}
-              className="min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <Layers className="w-4 h-4 shrink-0" />
-              <span>Flashcards{flashcards.length > 0 ? ` (${flashcards.length})` : ''}</span>
-            </button>
+            <div className="relative" ref={toolsMenuRef}>
+              <button
+                type="button"
+                aria-expanded={toolsMenuOpen}
+                onClick={() => {
+                  setToolsMenuOpen((o) => !o);
+                  setAccountMenuOpen(false);
+                }}
+                className={`min-h-[44px] inline-flex items-center gap-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  toolsMenuOpen
+                    ? 'text-[#2563EB] dark:text-blue-400 font-semibold'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span>Tools</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                    toolsMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setGradebookState({ open: true })}
-              className="min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <GraduationCap className="w-4 h-4 shrink-0" />
-              <span>Gradebook</span>
-            </button>
+              {toolsMenuOpen && (
+                <div className="kv-scale-in absolute right-0 top-full mt-2 w-72 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-2xl p-2 space-y-1 z-50">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setFlashcardsModalState({ open: true });
+                    }}
+                    className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <Layers className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span>Flashcards Deck</span>
+                    </span>
+                    {flashcards.length > 0 && (
+                      <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {flashcards.length}
+                      </span>
+                    )}
+                  </button>
 
-            <button
-              type="button"
-              onClick={() => setCalculatorOpen(true)}
-              className="min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <Calculator className="w-4 h-4 shrink-0" />
-              <span>Calculator</span>
-            </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setGradebookState({ open: true });
+                    }}
+                    className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <GraduationCap className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>Course Gradebook</span>
+                  </button>
 
-            <button
-              type="button"
-              onClick={() => setFeedbackModalState({ open: true, initialTab: 'feedback' })}
-              className="min-h-[44px] inline-flex items-center gap-1.5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <MessageSquarePlus className="w-4 h-4 shrink-0" />
-              <span>Feedback</span>
-            </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setCalculatorOpen(true);
+                    }}
+                    className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Calculator className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                    <span>Calculator &amp; Math Solver</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setOfflineModalState({
+                        open: true,
+                        initialTab: network.tier === 'limited' ? 'datasaver' : 'semester',
+                      });
+                    }}
+                    className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-2 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span>Offline Vault &amp; Insights</span>
+                    </span>
+                    {pendingSyncCount > 0 && (
+                      <span className="text-xs font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                        {pendingSyncCount}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setFeedbackModalState({ open: true, initialTab: 'feedback' });
+                    }}
+                    className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <MessageSquarePlus className="w-4 h-4 text-amber-500 shrink-0" />
+                    <span>Feedback &amp; Contact</span>
+                  </button>
+
+                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+                  <button
+                    type="button"
+                    onClick={() => setDarkMode((d) => !d)}
+                    className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      {darkMode ? (
+                        <Sun className="w-4 h-4 text-amber-500 shrink-0" />
+                      ) : (
+                        <Moon className="w-4 h-4 text-slate-500 shrink-0" />
+                      )}
+                      <span>{darkMode ? 'Light Appearance' : 'Dark Appearance'}</span>
+                    </span>
+                  </button>
+
+                  <div className="pt-1 px-1 pb-0.5">
+                    <PWAInstallButton fullWidth label="Install App" />
+                  </div>
+                </div>
+              )}
+            </div>
           </nav>
 
-          {/* Theme + Account */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setDarkMode((d) => !d)}
-              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-
+          {/* Zone 3: Single Clean Account / Primary CTA */}
+          <div className="flex items-center shrink-0">
             {isCloudConnected && user ? (
-              <div className="inline-flex items-center gap-1.5 pl-1">
-                {user.photoURL && !avatarFailed ? (
-                  <img
-                    src={user.photoURL}
-                    alt={user.displayName || 'Profile'}
-                    referrerPolicy="no-referrer"
-                    onError={() => setAvatarFailed(true)}
-                    className="w-8 h-8 rounded-full object-cover border border-slate-200 dark:border-slate-700"
-                  />
-                ) : (
-                  <div className="w-8 h-8 rounded-full bg-slate-200 dark:bg-slate-800 text-xs font-semibold flex items-center justify-center">
-                    {userInitials}
-                  </div>
-                )}
+              <div className="relative" ref={accountMenuRef}>
                 <button
                   type="button"
-                  onClick={() => void handleSignOut()}
-                  aria-label="Sign out"
-                  title="Sign out"
-                  className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  aria-expanded={accountMenuOpen}
+                  aria-label="Open account menu"
+                  onClick={() => {
+                    setAccountMenuOpen((o) => !o);
+                    setToolsMenuOpen(false);
+                  }}
+                  className="kv-pressable min-h-[44px] inline-flex items-center gap-2 px-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                 >
-                  <LogOut className="w-4 h-4" />
+                  {user.photoURL && !avatarFailed ? (
+                    <img
+                      src={user.photoURL}
+                      alt={user.displayName || 'Profile'}
+                      referrerPolicy="no-referrer"
+                      onError={() => setAvatarFailed(true)}
+                      className="w-8 h-8 rounded-full object-cover border border-slate-200 dark:border-slate-700"
+                    />
+                  ) : (
+                    <div className="w-8 h-8 rounded-full bg-[#2563EB] text-white text-xs font-semibold flex items-center justify-center">
+                      {userInitials}
+                    </div>
+                  )}
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 hidden sm:block" />
                 </button>
+
+                {accountMenuOpen && (
+                  <div className="kv-scale-in absolute right-0 top-full mt-2 w-64 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-2xl p-2 space-y-1 z-50">
+                    <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800">
+                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {user.displayName || 'Student Account'}
+                      </p>
+                      {user.email && (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {user.email}
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        setOfflineModalState({ open: true, initialTab: 'semester' });
+                      }}
+                      className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span>Offline Vault &amp; Sync</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDarkMode((d) => !d)}
+                      className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      {darkMode ? (
+                        <Sun className="w-4 h-4 text-amber-500 shrink-0" />
+                      ) : (
+                        <Moon className="w-4 h-4 text-slate-500 shrink-0" />
+                      )}
+                      <span>{darkMode ? 'Light Mode' : 'Dark Mode'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        void handleSignOut();
+                      }}
+                      className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                    >
+                      <LogOut className="w-4 h-4 shrink-0" />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                )}
               </div>
             ) : isDemoSession && demoSessionId ? (
-              <div className="inline-flex items-center gap-1">
+              <div className="inline-flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleOpenAuthModal}
-                  className="min-h-[44px] px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                  className="kv-pressable min-h-[40px] px-4 rounded-full text-xs font-semibold bg-[#2563EB] text-white hover:bg-blue-700 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <span className="inline-flex items-center gap-1">
-                    <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
-                    <span>Sign In</span>
-                  </span>
+                  Sign In
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleSignOut()}
                   aria-label="Exit demo session"
-                  className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  title="Exit demo"
+                  className="kv-pressable min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-full text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                 >
                   <LogOut className="w-4 h-4" />
                 </button>
@@ -2298,31 +2844,58 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleOpenAuthModal}
-                className="min-h-[44px] inline-flex items-center gap-1.5 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+                className="kv-pressable min-h-[40px] px-4 rounded-full text-xs font-semibold bg-[#2563EB] text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <CloudOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>Sign In</span>
+                Sign In
               </button>
             )}
           </div>
         </div>
       </header>
 
-      {/* Offline Status Strip */}
-      {!isOnline && (
+      {/* 3-State Connectivity Notice Strip */}
+      {network.tier === 'offline' ? (
         <div
           role="status"
           aria-live="polite"
-          className="bg-amber-500/10 border-b border-amber-500/25 px-4 py-2"
+          className="bg-amber-500/10 border-b border-amber-500/25 px-4 py-1.5"
         >
-          <div className="max-w-4xl mx-auto flex items-center justify-center gap-2 text-xs font-medium text-amber-800 dark:text-amber-200 text-center">
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-amber-800 dark:text-amber-200 text-center">
             <WifiOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
             <span>
-              Offline Mode — Cached handouts, flashcards, and quizzes work normally without internet.
+              Offline Mode — Cached handouts, flashcards, and practice quizzes work without internet.
+              {pendingSyncCount > 0 ? ` ${pendingSyncCount} quiz attempt(s) queued to sync.` : ''}
             </span>
+            <button
+              type="button"
+              onClick={() => setOfflineModalState({ open: true, initialTab: 'semester' })}
+              className="min-h-[36px] px-2.5 rounded-md underline hover:text-amber-950 dark:hover:text-white cursor-pointer"
+            >
+              Open Offline Vault
+            </button>
           </div>
         </div>
-      )}
+      ) : network.tier === 'limited' ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="bg-amber-500/10 border-b border-amber-500/20 px-4 py-1.5"
+        >
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-amber-800 dark:text-amber-200 text-center">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              Limited Connection ({network.effectiveType || 'slow'}) — Cached materials are prioritized to save data.
+            </span>
+            <button
+              type="button"
+              onClick={() => setOfflineModalState({ open: true, initialTab: 'datasaver' })}
+              className="min-h-[36px] px-2.5 rounded-md underline hover:text-amber-950 dark:hover:text-white cursor-pointer"
+            >
+              Data Saver &amp; Sync
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* Auth / Setup Notice Strip */}
       {(authError || (isCloudConnected && firestoreSetupNotice && !dismissedSetupNotice)) && (
@@ -2423,15 +2996,54 @@ export default function App() {
               onNotify={pushToast}
             />
           </Suspense>
+        ) : activeWorkspaceView === 'overview' ? (
+          <Suspense fallback={null}>
+            <LandingPage
+              isCloudConnected={isCloudConnected}
+              isDemoSession={isDemoSession}
+              hasSavedNotes={notes.length > 0}
+              onStartHandout={() => {
+                explicitOverviewRef.current = false;
+                setActiveWorkspaceView('library');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onTrySampleHandout={() => {
+                explicitOverviewRef.current = false;
+                setActiveWorkspaceView('library');
+                void handleLoadSampleHandout();
+              }}
+              onOpenAskAi={() => {
+                explicitOverviewRef.current = false;
+                setActiveWorkspaceView('chat');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onOpenPlanner={() => {
+                explicitOverviewRef.current = false;
+                setActiveWorkspaceView('planner');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onStartDemoSession={handleStartDemoSession}
+              onOpenAuth={handleOpenAuthModal}
+              onOpenFeedbackContact={() =>
+                setFeedbackModalState({ open: true, initialTab: 'contact' })
+              }
+            />
+          </Suspense>
         ) : (
           <LibraryView
             isCloudConnected={isCloudConnected}
             isOnline={isOnline}
+            networkTier={network.tier}
+            pendingSyncCount={pendingSyncCount}
             isDemoSession={isDemoSession}
             offlineNoteIds={offlineNoteIds}
             cachedQuizNoteIds={cachedQuizNoteIds}
             onConnectCloud={handleOpenAuthModal}
             onStartDemoSession={handleStartDemoSession}
+            onLoadSampleHandout={handleLoadSampleHandout}
+            onOpenOfflineCenter={(tab = 'semester') =>
+              setOfflineModalState({ open: true, initialTab: tab })
+            }
             courses={courses}
             notes={notes}
             filter={libraryFilter}
@@ -2440,6 +3052,7 @@ export default function App() {
             dropError={dropError}
             onClearDropError={() => setDropError(null)}
             onDropHandout={handleDropHandout}
+            onImportMultipleFiles={handleImportHandouts}
             onOpenReader={(note, initialTab = 'breakdown') =>
               setReaderState({ note, initialTab })
             }
@@ -2450,16 +3063,29 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile More Tools Drawer (Gradebook, Calculator + Math AI, Feedback) */}
+      {/* Mobile More Tools Drawer (Overview, Gradebook, Calculator + Math AI, Feedback) */}
       {mobileToolsOpen && (
         <div
-          className="md:hidden fixed inset-0 z-40 bg-slate-950/50"
+          className="md:hidden fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-xs"
           onClick={() => setMobileToolsOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="fixed bottom-16 inset-x-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-2xl p-2 grid grid-cols-1 gap-1"
+            className="kv-sheet-up fixed bottom-16 inset-x-3 rounded-3xl border border-slate-200/80 dark:border-slate-800 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md shadow-2xl p-2 grid grid-cols-1 gap-1"
           >
+            <button
+              type="button"
+              onClick={() => {
+                setMobileToolsOpen(false);
+                explicitOverviewRef.current = true;
+                setActiveWorkspaceView('overview');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="kv-pressable min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+              <span>KlasVault Overview &amp; Tour</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -2486,13 +3112,46 @@ export default function App() {
               type="button"
               onClick={() => {
                 setMobileToolsOpen(false);
+                setOfflineModalState({ open: true, initialTab: 'semester' });
+              }}
+              className="min-h-[44px] px-3.5 rounded-xl flex items-center justify-between gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-3">
+                <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>Download My Semester &amp; Insights</span>
+              </span>
+              {pendingSyncCount > 0 && (
+                <span className="font-mono text-xs font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
+                  {pendingSyncCount} pending
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileToolsOpen(false);
                 setFeedbackModalState({ open: true, initialTab: 'feedback' });
               }}
-              className="min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              className="kv-pressable min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <MessageSquarePlus className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
               <span>Feedback &amp; Creator Contact</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              className="kv-pressable min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              {darkMode ? (
+                <Sun className="w-4 h-4 text-amber-500 shrink-0" />
+              ) : (
+                <Moon className="w-4 h-4 text-slate-600 shrink-0" />
+              )}
+              <span>{darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}</span>
+            </button>
+            <div className="pt-1 px-1">
+              <PWAInstallButton fullWidth />
+            </div>
           </div>
         </div>
       )}
@@ -2500,7 +3159,7 @@ export default function App() {
       {/* Mobile Bottom Nav Bar (>=44px tap height, 5 core tabs) */}
       <nav
         aria-label="Mobile workspace navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white dark:bg-[#111827] border-t border-slate-200 dark:border-slate-800 grid grid-cols-5"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-5"
       >
         <button
           type="button"
@@ -2618,11 +3277,21 @@ export default function App() {
             initialViewMode={readerState.initialTab}
             courseColor={courseColorMap.get(readerState.note.courseCode.toUpperCase())}
             flashcards={flashcards}
+            todos={todos}
             onClose={() => setReaderState(null)}
             onUpdateNote={handleUpdateNote}
             onCreateFlashcard={handleCreateFlashcard}
             onReviewFlashcard={handleReviewFlashcard}
             onDeleteFlashcard={handleDeleteFlashcard}
+            onAddTodo={handleAddTodo}
+            onAddMultipleTodos={handleAddMultipleTodos}
+            onToggleTodo={handleToggleTodo}
+            onDeleteTodo={handleDeleteTodo}
+            onOpenPlanner={() => {
+              setReaderState(null);
+              setActiveWorkspaceView('planner');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             onAskAi={handleAskAiAboutNote}
             onMasterNote={handleMasterNote}
           />
@@ -2681,6 +3350,45 @@ export default function App() {
             onClose={() => setFeedbackModalState((prev) => ({ ...prev, open: false }))}
             onOpenAuth={handleOpenAuthModal}
             onSuccessToast={(msg) => pushToast(msg, 'success')}
+          />
+        )}
+
+        {offlineModalState.open && (
+          <OfflineSemesterModal
+            open={offlineModalState.open}
+            initialTab={offlineModalState.initialTab}
+            storageUserId={activeUserId}
+            isCloudConnected={isCloudConnected}
+            network={network}
+            dataSaver={dataSaver}
+            onUpdateDataSaver={handleUpdateDataSaver}
+            courses={courses}
+            notes={notes}
+            quizResults={quizResults}
+            flashcards={flashcards}
+            todos={todos}
+            offlineNoteIds={offlineNoteIds}
+            cachedQuizNoteIds={cachedQuizNoteIds}
+            pendingSyncCount={pendingSyncCount}
+            syncingNow={syncingNow}
+            onSyncNow={handleManualSyncNow}
+            onRefreshCacheState={() => refreshOfflineCacheState(activeUserId)}
+            onNoteContentHydrated={handleNoteContentHydrated}
+            onOpenNote={(note, tab = 'breakdown') => {
+              setOfflineModalState((prev) => ({ ...prev, open: false }));
+              setReaderState({ note, initialTab: tab });
+            }}
+            onOpenFlashcards={(courseCode) => {
+              setOfflineModalState((prev) => ({ ...prev, open: false }));
+              setFlashcardsModalState({ open: true, courseCode });
+            }}
+            onOpenPlanner={() => {
+              setOfflineModalState((prev) => ({ ...prev, open: false }));
+              setActiveWorkspaceView('planner');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onNotify={pushToast}
+            onClose={() => setOfflineModalState((prev) => ({ ...prev, open: false }))}
           />
         )}
       </Suspense>
