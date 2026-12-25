@@ -1,19 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { useDropzone, type FileRejection } from 'react-dropzone';
 import {
   Award,
   BookOpen,
   CheckCircle2,
-  Cloud,
   Download,
   FileUp,
   FolderOpen,
-  Layers,
   Loader2,
   MessageCircle,
-  MessageSquareText,
   Search,
-  Share2,
   Sparkles,
   Trash2,
   X,
@@ -98,15 +95,15 @@ const PROCESSING_STAGES: Array<{ stage: 1 | 2 | 3; label: string }> = [
 ];
 
 export function LibraryView({
-  isCloudConnected,
+  isCloudConnected: _isCloudConnected,
   isOnline = true,
   networkTier,
   pendingSyncCount = 0,
-  isDemoSession = false,
+  isDemoSession: _isDemoSession = false,
   offlineNoteIds,
   cachedQuizNoteIds,
-  onConnectCloud,
-  onStartDemoSession,
+  onConnectCloud: _onConnectCloud,
+  onStartDemoSession: _onStartDemoSession,
   onLoadSampleHandout,
   onOpenOfflineCenter,
   courses,
@@ -119,11 +116,12 @@ export function LibraryView({
   onDropHandout,
   onImportMultipleFiles,
   onOpenReader,
-  onAskAi,
+  onAskAi: _onAskAi,
   onDeleteNote,
   onNotify,
 }: LibraryViewProps) {
   const [courseCodeInput, setCourseCodeInput] = useState('');
+  const [showCourseCodeInput, setShowCourseCodeInput] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -134,6 +132,20 @@ export function LibraryView({
   const [loadingSample, setLoadingSample] = useState(false);
   const multiFileInputRef = useRef<HTMLInputElement | null>(null);
   const { isInstalled } = usePWAInstall();
+
+  useEffect(() => {
+    if (!transferHubOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTransferHubOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [transferHubOpen]);
 
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -271,48 +283,27 @@ export function LibraryView({
   );
 
   return (
-    <div className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-6 sm:py-8 space-y-7 kv-fade-up">
-      {/* Clean Study Vault Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+    <div className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-6 sm:py-8 space-y-6 kv-fade-up">
+      {/* Calm Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
         <div className="space-y-1">
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Study Vault
+            Your Handouts
           </h1>
-          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {notes.length} {notes.length === 1 ? 'handout' : 'handouts'} · {offlineCount} saved offline · 100L–500L+
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <PWAInstallButton compact label="Install App" />
-          {!isCloudConnected && (
-            <button
-              type="button"
-              onClick={onConnectCloud}
-              className="kv-pressable min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-full text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:border-[#2563EB]/50 cursor-pointer whitespace-nowrap"
-            >
-              <Cloud className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
-              <span>Sync Devices</span>
-            </button>
-          )}
-          {!isCloudConnected && !isDemoSession && onStartDemoSession && notes.length === 0 && (
-            <button
-              type="button"
-              onClick={onStartDemoSession}
-              className="kv-pressable min-h-[44px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer whitespace-nowrap"
-            >
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>Demo Mode</span>
-            </button>
+          {notes.length > 0 && (
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums">
+              {notes.length} {notes.length === 1 ? 'handout' : 'handouts'}
+              {offlineCount > 0 ? ` · ${offlineCount} saved offline` : ''}
+            </p>
           )}
         </div>
       </div>
 
-      {/* Elevated Cubbes-Style Import Hub */}
+      {/* Simple Single-Action Upload Box */}
       <section
-        aria-label="Import lecture handout"
+        aria-label="Upload a handout"
         {...getRootProps()}
-        className={`rounded-3xl border bg-white dark:bg-[#111827] kv-surface p-4 sm:p-6 transition-all duration-200 ${
+        className={`rounded-3xl border bg-white dark:bg-[#111827] kv-surface p-5 sm:p-8 transition-all duration-200 ${
           isDragActive
             ? 'border-[#2563EB] ring-4 ring-[#2563EB]/10 scale-[1.005]'
             : 'border-slate-200/80 dark:border-slate-800'
@@ -340,7 +331,7 @@ export function LibraryView({
                   {processingProgress.fileName}
                 </p>
                 <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
-                  Building your offline exam pack...
+                  Preparing your notes and quiz...
                 </h2>
               </div>
             </div>
@@ -374,52 +365,40 @@ export function LibraryView({
             </div>
           </div>
         ) : (
-          <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-700/80 bg-[#F7F8FD]/70 dark:bg-[#0B1120]/70 p-5 sm:p-7">
-            <div className="max-w-2xl mx-auto text-center space-y-5">
-              <div className="flex flex-col items-center space-y-2">
-                <div className="w-12 h-12 rounded-2xl bg-[#2563EB]/12 flex items-center justify-center">
-                  <FileUp className="w-6 h-6 text-[#2563EB] dark:text-blue-400" />
-                </div>
-                <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                  Import a lecture handout
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-lg leading-relaxed">
-                  Drop PDF, DOCX, PPTX, or whiteboard photos here, or transfer straight from WhatsApp, Google Drive, and Telegram — extracted locally with zero mobile data waste.
-                </p>
+          <div className="max-w-lg mx-auto text-center space-y-5 py-2">
+            <div className="space-y-2">
+              <div className="w-12 h-12 rounded-2xl bg-[#2563EB]/10 flex items-center justify-center mx-auto">
+                <FileUp className="w-6 h-6 text-[#2563EB] dark:text-blue-400" />
               </div>
+              <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+                Add a handout
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                Upload a PDF, Word file, PowerPoint, or photo to get clear notes, flashcards, and a quiz.
+              </p>
+            </div>
 
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
-                <input
-                  type="text"
-                  value={courseCodeInput}
-                  maxLength={VAULT_LIMITS.COURSE_CODE_MAX}
-                  onChange={(e) => setCourseCodeInput(e.target.value)}
-                  aria-label="Course code (optional)"
-                  placeholder="Course code (auto-detected if blank)"
-                  className="min-h-[46px] sm:w-64 px-4 text-sm font-mono rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100 placeholder:font-sans placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/25 focus:border-[#2563EB]"
-                />
+            <div className="flex flex-col items-center gap-3">
+              <button
+                type="button"
+                onClick={open}
+                className="kv-pressable w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-8 rounded-full text-sm font-semibold bg-[#2563EB] text-white hover:bg-blue-700 shadow-sm shadow-blue-600/20 cursor-pointer whitespace-nowrap"
+              >
+                <FolderOpen className="w-4 h-4 shrink-0" />
+                <span>Upload Handout</span>
+              </button>
 
-                <button
-                  type="button"
-                  onClick={open}
-                  className="kv-pressable min-h-[46px] inline-flex items-center justify-center gap-2 px-6 rounded-full text-sm font-semibold bg-[#2563EB] text-white hover:bg-blue-700 shadow-sm shadow-blue-600/20 cursor-pointer whitespace-nowrap"
-                >
-                  <FolderOpen className="w-4 h-4 shrink-0" />
-                  <span>Choose Files / Drive</span>
-                </button>
-              </div>
-
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs sm:text-sm">
                 <button
                   type="button"
                   onClick={() => setTransferHubOpen(true)}
-                  className="kv-pressable min-h-[44px] inline-flex items-center justify-center gap-2 px-5 rounded-full text-xs sm:text-sm font-semibold border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-500/20 cursor-pointer whitespace-nowrap"
+                  className="min-h-[44px] inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer whitespace-nowrap"
                 >
-                  <Share2 className="w-4 h-4 shrink-0" />
-                  <span>Transfer from WhatsApp &amp; Apps</span>
+                  <MessageCircle className="w-4 h-4 shrink-0" />
+                  <span>From WhatsApp or Drive</span>
                 </button>
 
-                {onLoadSampleHandout && (
+                {onLoadSampleHandout && notes.length === 0 && (
                   <button
                     type="button"
                     disabled={loadingSample}
@@ -430,127 +409,155 @@ export function LibraryView({
                         setLoadingSample(false)
                       );
                     }}
-                    className="kv-pressable min-h-[44px] inline-flex items-center justify-center gap-2 px-5 rounded-full text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    className="min-h-[44px] inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
                   >
                     {loadingSample ? (
-                      <Loader2 className="w-4 h-4 animate-spin text-[#2563EB] shrink-0" />
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB] shrink-0" />
                     ) : (
-                      <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                      <Sparkles className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
                     )}
-                    <span>{loadingSample ? 'Loading Sample...' : 'Try Sample Handout'}</span>
+                    <span>{loadingSample ? 'Loading sample...' : 'Try a sample handout'}</span>
                   </button>
                 )}
               </div>
 
-              <p className="text-[11px] font-mono text-slate-400">
-                PDF, DOCX, PPTX, TXT, MD or Photo · Up to 20 MB · Cached Offline
-              </p>
+              {showCourseCodeInput ? (
+                <div className="w-full max-w-xs flex items-center gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={courseCodeInput}
+                    maxLength={VAULT_LIMITS.COURSE_CODE_MAX}
+                    onChange={(e) => setCourseCodeInput(e.target.value)}
+                    aria-label="Course code (optional)"
+                    placeholder="e.g. CSC 101"
+                    className="flex-1 min-h-[44px] px-4 text-sm font-mono rounded-full border border-slate-200 dark:border-slate-700 bg-[#F7F8FD] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 placeholder:font-sans placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/25 focus:border-[#2563EB]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCourseCodeInput('');
+                      setShowCourseCodeInput(false);
+                    }}
+                    aria-label="Hide course code field"
+                    className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowCourseCodeInput(true)}
+                  className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 underline-offset-2 hover:underline cursor-pointer"
+                >
+                  Add course code (optional)
+                </button>
+              )}
             </div>
+
+            <p className="text-xs text-slate-400">
+              PDF, DOCX, PPTX, TXT, MD or Photo · Up to 20 MB
+            </p>
           </div>
         )}
       </section>
 
-      {transferHubOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Transfer handouts from WhatsApp, Drive, Telegram, and phone files"
-          onClick={() => setTransferHubOpen(false)}
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
-        >
+      {transferHubOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="kv-sheet-up sm:kv-scale-in w-full sm:max-w-lg max-h-[88vh] overflow-y-auto rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-2xl p-5 sm:p-6 space-y-4 text-left"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Get a handout from WhatsApp, Drive, or phone files"
+            onClick={() => setTransferHubOpen(false)}
+            className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
           >
-            <div className="sm:hidden w-10 h-1.5 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto -mt-1 mb-1" />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="kv-sheet-up sm:kv-scale-in w-full sm:max-w-md max-h-[90dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-2xl p-5 sm:p-6 space-y-5 text-left"
+            >
+              <div className="sm:hidden w-10 h-1.5 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto -mt-1" />
 
-            <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1">
-                <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-                  Transfer from WhatsApp &amp; Other Apps
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Web browsers cannot open WhatsApp directly for privacy reasons—pick the fastest method below:
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTransferHubOpen(false)}
-                aria-label="Close transfer options"
-                className="kv-pressable min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Option 1: Direct Share Sheet from WhatsApp / Telegram / Drive */}
-            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4 space-y-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-emerald-500/15 flex items-center justify-center shrink-0">
-                  <MessageCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                    Get a handout from WhatsApp
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                    Pick the option that works best right now.
+                  </p>
                 </div>
-                <div>
+                <button
+                  type="button"
+                  onClick={() => setTransferHubOpen(false)}
+                  aria-label="Close"
+                  className="kv-pressable min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0 -mr-1.5 -mt-1.5"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Fastest direct option: Pick saved file */}
+              <div className="space-y-3">
+                <div className="space-y-1">
                   <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Method 1: Share directly from WhatsApp / Telegram / Drive
+                    1. Pick from your phone or laptop
                   </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    1-tap import straight from any class group or drive folder
+                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                    Open <span className="font-medium text-slate-800 dark:text-slate-200">WhatsApp Documents</span>, <span className="font-medium text-slate-800 dark:text-slate-200">Downloads</span>, or <span className="font-medium text-slate-800 dark:text-slate-200">Google Drive</span>. You can pick more than one file.
                   </p>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => multiFileInputRef.current?.click()}
+                  className="kv-pressable w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-5 rounded-full text-sm font-semibold bg-[#2563EB] text-white hover:bg-blue-700 shadow-sm shadow-blue-600/20 cursor-pointer"
+                >
+                  <FolderOpen className="w-4 h-4 shrink-0" />
+                  <span>Choose Files Now</span>
+                </button>
               </div>
 
-              <ol className="text-xs text-slate-700 dark:text-slate-300 space-y-1.5 leading-relaxed">
-                <li>
-                  <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">1.</span>{' '}
-                  {isInstalled
-                    ? 'KlasVault is installed on this device and ready in your Share sheet.'
-                    : 'Tap Install App below once so KlasVault registers in your phone Share menu.'}
-                </li>
-                <li>
-                  <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">2.</span>{' '}
-                  Open <span className="font-semibold">WhatsApp, Telegram, or Google Drive</span> → tap your PDF/DOCX/PPTX handout → tap <span className="font-semibold">Share</span> → choose <span className="font-semibold">KlasVault</span>.
-                </li>
-              </ol>
+              <div className="border-t border-slate-100 dark:border-slate-800" />
 
-              {!isInstalled && (
-                <div className="pt-0.5">
-                  <PWAInstallButton fullWidth label="Install App to Enable WhatsApp Share" />
-                </div>
-              )}
-            </div>
-
-            {/* Option 2: Already downloaded files (WhatsApp Documents / Google Drive / Downloads) */}
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0B1120] p-4 space-y-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-[#2563EB]/15 flex items-center justify-center shrink-0">
-                  <FolderOpen className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
-                </div>
-                <div>
+              {/* Second option: Direct Share from WhatsApp chat */}
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <MessageCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Method 2: Pick saved files (WhatsApp Docs, Drive, iPhone Files)
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Works on iPhone, Android, and Laptop—supports selecting multiple handouts at once
+                    2. Share straight from WhatsApp
                   </p>
                 </div>
+
+                <ol className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
+                  <li>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">1.</span>{' '}
+                    Open your WhatsApp group and tap the handout file.
+                  </li>
+                  <li>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">2.</span>{' '}
+                    Tap <span className="font-semibold text-slate-900 dark:text-slate-100">Share</span> and choose <span className="font-semibold text-slate-900 dark:text-slate-100">KlasVault</span>.
+                  </li>
+                </ol>
+
+                {isInstalled ? (
+                  <p className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>KlasVault is already ready in your Share menu.</span>
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Install once so KlasVault appears in your Share menu:
+                    </p>
+                    <PWAInstallButton fullWidth label="Install KlasVault for Quick Share" />
+                  </div>
+                )}
               </div>
-
-              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                Look inside <span className="font-medium">Downloads</span>, <span className="font-medium">WhatsApp Documents</span>, <span className="font-medium">Google Drive</span>, or <span className="font-medium">On My iPhone</span>. Course codes like <span className="font-mono">FIN 301</span> or <span className="font-mono">CSC 101</span> auto-fill from filenames.
-              </p>
-
-              <button
-                type="button"
-                onClick={() => multiFileInputRef.current?.click()}
-                className="kv-pressable w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 rounded-xl text-sm font-semibold bg-[#2563EB] text-white hover:bg-blue-700 cursor-pointer"
-              >
-                <FileUp className="w-4 h-4 shrink-0" />
-                <span>Browse Phone / Drive / WhatsApp Files</span>
-              </button>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {(combinedDropError || actionError) && (
         <div
@@ -799,36 +806,16 @@ export function LibraryView({
 
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="pt-3 border-t border-slate-100 dark:border-slate-800/80 grid grid-cols-2 sm:flex sm:items-center gap-2"
+                      className="pt-3 border-t border-slate-100 dark:border-slate-800/80 flex items-center gap-2"
                     >
                       <button
                         type="button"
                         onClick={() => onOpenReader(note, 'breakdown')}
-                        className="kv-pressable min-h-[44px] sm:flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                        className="kv-pressable flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl text-xs sm:text-sm font-semibold bg-[#2563EB] text-white hover:bg-blue-700 whitespace-nowrap cursor-pointer"
                       >
-                        <BookOpen className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
-                        <span>Breakdown</span>
+                        <BookOpen className="w-4 h-4 shrink-0" />
+                        <span>Open Handout</span>
                       </button>
-
-                      <button
-                        type="button"
-                        onClick={() => onOpenReader(note, 'flashcards')}
-                        className="kv-pressable min-h-[44px] sm:flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-                      >
-                        <Layers className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                        <span>Flashcards</span>
-                      </button>
-
-                      {onAskAi && (
-                        <button
-                          type="button"
-                          onClick={() => onAskAi(note)}
-                          className="kv-pressable min-h-[44px] sm:flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-                        >
-                          <MessageSquareText className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                          <span>Ask AI</span>
-                        </button>
-                      )}
 
                       <button
                         type="button"
@@ -836,13 +823,13 @@ export function LibraryView({
                         onClick={() => onOpenReader(note, 'quiz')}
                         title={
                           !canOpenQuiz
-                            ? 'Connect to internet to generate 5-Q quiz'
+                            ? 'Connect to internet to generate quiz'
                             : undefined
                         }
-                        className="kv-pressable min-h-[44px] sm:flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-xs font-semibold bg-[#2563EB] text-white hover:bg-blue-700 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
+                        className="kv-pressable min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 rounded-xl text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
                       >
-                        <Award className="w-3.5 h-3.5 shrink-0" />
-                        <span>5-Q Quiz</span>
+                        <Award className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                        <span>Take Quiz</span>
                       </button>
                     </div>
                   </article>

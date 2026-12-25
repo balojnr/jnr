@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CheckCircle2, Download, ExternalLink, MoreVertical, Share, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
@@ -16,6 +17,15 @@ export function PWAInstallButton({
   const { isInstallable, isNativePromptReady, isInstalled, isIos, platform, promptInstall } =
     usePWAInstall();
   const [showGuideModal, setShowGuideModal] = useState(false);
+
+  useEffect(() => {
+    if (!showGuideModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowGuideModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showGuideModal]);
 
   if (isInstalled) {
     if (compact) return null;
@@ -55,14 +65,16 @@ export function PWAInstallButton({
         <span>{label}</span>
       </button>
 
-      {showGuideModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Install KlasVault on your device"
-          onClick={() => setShowGuideModal(false)}
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
-        >
+      {showGuideModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Install KlasVault on your device"
+            onClick={() => setShowGuideModal(false)}
+            className="fixed inset-0 z-[60] bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
           <div
             onClick={(e) => e.stopPropagation()}
             className="kv-sheet-up sm:kv-scale-in w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-2xl p-5 sm:p-6 space-y-4 text-left"
@@ -167,9 +179,10 @@ export function PWAInstallButton({
             >
               Got It
             </button>
-          </div>
-        </div>
-      )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

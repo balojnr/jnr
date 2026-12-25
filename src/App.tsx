@@ -227,13 +227,9 @@ export default function App() {
       if (viewParam === 'overview' || window.location.hash === '#overview') return 'overview';
       if (viewParam === 'chat') return 'chat';
       if (viewParam === 'planner') return 'planner';
-      if (viewParam === 'library') return 'library';
-      const hasDemo = Boolean(safeStorageGet('klasvault_demo_session_id')?.startsWith('demo_user_'));
-      if (hasDemo) return 'library';
-      const guestLib = loadUserScopedLibrary('guest');
-      if (guestLib.notes.length > 0) return 'library';
+      return 'library';
     }
-    return 'overview';
+    return 'library';
   });
   const explicitOverviewRef = useRef<boolean>(
     typeof window !== 'undefined' &&
@@ -2531,15 +2527,15 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              explicitOverviewRef.current = true;
-              setActiveWorkspaceView('overview');
+              explicitOverviewRef.current = false;
+              setActiveWorkspaceView('library');
               setReaderState(null);
               setFlashcardsModalState({ open: false });
               setToolsMenuOpen(false);
               setAccountMenuOpen(false);
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            aria-label="Open KlasVault overview landing page"
+            aria-label="Go to Your Handouts"
             className="kv-pressable min-h-[44px] inline-flex items-center gap-2 text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 hover:text-[#2563EB] dark:hover:text-blue-400 font-[family-name:var(--font-display)] whitespace-nowrap shrink-0 cursor-pointer"
           >
             <svg
@@ -2650,7 +2646,7 @@ export default function App() {
                   >
                     <span className="inline-flex items-center gap-2.5">
                       <Layers className="w-4 h-4 text-amber-500 shrink-0" />
-                      <span>Flashcards Deck</span>
+                      <span>Flashcards</span>
                     </span>
                     {flashcards.length > 0 && (
                       <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -2668,7 +2664,7 @@ export default function App() {
                     className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
                   >
                     <GraduationCap className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <span>Course Gradebook</span>
+                    <span>Gradebook</span>
                   </button>
 
                   <button
@@ -2680,7 +2676,7 @@ export default function App() {
                     className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
                   >
                     <Calculator className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-                    <span>Calculator &amp; Math Solver</span>
+                    <span>Calculator</span>
                   </button>
 
                   <button
@@ -2696,7 +2692,7 @@ export default function App() {
                   >
                     <span className="inline-flex items-center gap-2.5">
                       <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <span>Offline Vault &amp; Insights</span>
+                      <span>Offline &amp; Insights</span>
                     </span>
                     {pendingSyncCount > 0 && (
                       <span className="text-xs font-mono tabular-nums text-amber-600 dark:text-amber-400">
@@ -2717,6 +2713,20 @@ export default function App() {
                     <span>Feedback &amp; Contact</span>
                   </button>
 
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      explicitOverviewRef.current = true;
+                      setActiveWorkspaceView('overview');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="kv-pressable w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-[#F7F8FD] dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                    <span>About KlasVault</span>
+                  </button>
+
                   <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
 
                   <button
@@ -2730,7 +2740,7 @@ export default function App() {
                       ) : (
                         <Moon className="w-4 h-4 text-slate-500 shrink-0" />
                       )}
-                      <span>{darkMode ? 'Light Appearance' : 'Dark Appearance'}</span>
+                      <span>{darkMode ? 'Light Mode' : 'Dark Mode'}</span>
                     </span>
                   </button>
 
@@ -3084,7 +3094,7 @@ export default function App() {
               className="kv-pressable min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-              <span>KlasVault Overview &amp; Tour</span>
+              <span>About KlasVault</span>
             </button>
             <button
               type="button"
@@ -3095,7 +3105,7 @@ export default function App() {
               className="min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <GraduationCap className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span>Course Gradebook &amp; Exam Target</span>
+              <span>Gradebook</span>
             </button>
             <button
               type="button"
@@ -3106,7 +3116,7 @@ export default function App() {
               className="min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <Calculator className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
-              <span>Calculator &amp; AI Math Solver</span>
+              <span>Calculator</span>
             </button>
             <button
               type="button"
@@ -3118,7 +3128,7 @@ export default function App() {
             >
               <span className="inline-flex items-center gap-3">
                 <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span>Download My Semester &amp; Insights</span>
+                <span>Offline &amp; Insights</span>
               </span>
               {pendingSyncCount > 0 && (
                 <span className="font-mono text-xs font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
@@ -3135,7 +3145,7 @@ export default function App() {
               className="kv-pressable min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <MessageSquarePlus className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span>Feedback &amp; Creator Contact</span>
+              <span>Feedback &amp; Contact</span>
             </button>
             <button
               type="button"
@@ -3147,7 +3157,7 @@ export default function App() {
               ) : (
                 <Moon className="w-4 h-4 text-slate-600 shrink-0" />
               )}
-              <span>{darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}</span>
+              <span>{darkMode ? 'Light Mode' : 'Dark Mode'}</span>
             </button>
             <div className="pt-1 px-1">
               <PWAInstallButton fullWidth />

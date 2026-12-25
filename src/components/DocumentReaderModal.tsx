@@ -1454,7 +1454,7 @@ export function DocumentReaderModal({
               }`}
             >
               <BookOpen className="w-4 h-4 shrink-0" />
-              <span>Exam Breakdown</span>
+              <span>Notes</span>
             </button>
 
             <button
@@ -1473,7 +1473,7 @@ export function DocumentReaderModal({
             >
               <Layers className="w-4 h-4 shrink-0" />
               <span>
-                Flashcards &amp; Quiz
+                Cards &amp; Quiz
                 {noteFlashcards.length > 0 ? ` (${noteFlashcards.length})` : ''}
               </span>
             </button>
@@ -1516,7 +1516,7 @@ export function DocumentReaderModal({
             >
               <Calendar className="w-4 h-4 shrink-0" />
               <span>
-                Study Plan{displayScopedCount > 0 ? ` (${displayScopedCount})` : ''}
+                Plan{displayScopedCount > 0 ? ` (${displayScopedCount})` : ''}
               </span>
             </button>
           </div>
@@ -1550,15 +1550,15 @@ export function DocumentReaderModal({
           {/* TAB 1: EXAM BREAKDOWN */}
           {activeTab === 'breakdown' && (
             <div key="tab-breakdown" className="kv-tab-enter max-w-3xl mx-auto space-y-4">
-              {!editing && (
+              {!editing && ((!effectiveBreakdown && isOnline) || onUpdateNote) && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div>
                     {!effectiveBreakdown && isOnline && (
                       <button
                         type="button"
                         disabled={generatingPack}
                         onClick={() => void handleGenerateStudyPackHere()}
-                        className="kv-pressable min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-semibold bg-[#2563EB] text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                        className="kv-pressable min-h-[44px] inline-flex items-center gap-1.5 px-4 rounded-xl text-xs font-semibold bg-[#2563EB] text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
                       >
                         {generatingPack ? (
                           <Loader2 className="w-4 h-4 animate-spin" />
@@ -1567,35 +1567,11 @@ export function DocumentReaderModal({
                         )}
                         <span>
                           {generatingPack
-                            ? 'Generating Breakdown & Quiz...'
-                            : 'Generate Exam Breakdown + Quiz'}
+                            ? 'Generating notes & quiz...'
+                            : 'Generate Notes & Quiz'}
                         </span>
                       </button>
                     )}
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPracticeMode('flashcards');
-                        setActiveTab('practice');
-                      }}
-                      className="kv-pressable min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                    >
-                      <Layers className="w-3.5 h-3.5 text-amber-500" />
-                      <span>Practice Flashcards</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPracticeMode('quiz');
-                        setActiveTab('practice');
-                      }}
-                      className="kv-pressable min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                    >
-                      <Award className="w-3.5 h-3.5 text-emerald-500" />
-                      <span>Take 5-Q Quiz</span>
-                    </button>
                   </div>
 
                   {onUpdateNote && (
